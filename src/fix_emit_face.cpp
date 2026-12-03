@@ -240,19 +240,28 @@ void FixEmitFace::grid_changed()
   //       could instead weight by cell face area
 
   if (np > 0.0) {
-    int all,nupto,tasks_with_no_extra;
-    int npint = static_cast<int> (np);
-    MPI_Allreduce(&ntask,&all,1,MPI_INT,MPI_SUM,world);
+    // compute in bigint: np is a user-supplied global count that can
+    //   exceed 2^31, and the task total summed over all procs can too
+
+    bigint all,nupto,tasks_with_no_extra;
+    bigint npint = static_cast<bigint> (np);
+    bigint ntask_big = ntask;
+    MPI_Allreduce(&ntask_big,&all,1,MPI_SPARTA_BIGINT,MPI_SUM,world);
     if (all) {
-      npertask = npint / all;
+      bigint npertask_big = npint / all;
+      if (npertask_big > MAXSMALLINT)
+        error->all(FLERR,"Fix emit/face insertion count per task "
+                   "exceeds 2^31");
+      npertask = npertask_big;
       tasks_with_no_extra = all - (npint % all);
       npremain_pertask = (np - npint) / all;
     } else {
-      npertask = tasks_with_no_extra = 0;
+      npertask = 0;
+      tasks_with_no_extra = 0;
       npremain_pertask = 0.0;
     }
 
-    MPI_Scan(&ntask,&nupto,1,MPI_INT,MPI_SUM,world);
+    MPI_Scan(&ntask_big,&nupto,1,MPI_SPARTA_BIGINT,MPI_SUM,world);
     if (tasks_with_no_extra < nupto-ntask) nthresh = 0;
     else if (tasks_with_no_extra >= nupto) nthresh = ntask;
     else nthresh = tasks_with_no_extra - (nupto-ntask);
@@ -491,6 +500,20 @@ void FixEmitFace::perform_task_onepass()
   double *lo,*hi,*normal,*vstream,*vscale;
   Particle::OnePart *p;
 
+  // if global timestep was reset since tasks were created (e.g. fix dt/reset),
+  //   rescale non-subsonic insertion counts which are proportional to dt
+
+  if (!subsonic && update->dt != dt) {
+    double dtratio = update->dt / dt;
+    for (int i = 0; i < ntask; i++) {
+      tasks[i].ntarget *= dtratio;
+      if (perspecies)
+        for (isp = 0; isp < nspecies; isp++) tasks[i].ntargetsp[isp] *= dtratio;
+      if (tasks[i].ntarget >= MAXSMALLINT)
+        error->one(FLERR,"Fix emit/face insertion count exceeds 32-bit int");
+    }
+  }
+
   dt = update->dt;
   int *species = particle->mixture[imix]->species;
 
@@ -677,6 +700,20 @@ void FixEmitFace::perform_task_twopass()
   double x[3],v[3];
   double *lo,*hi,*normal,*vstream,*vscale;
   Particle::OnePart *p;
+
+  // if global timestep was reset since tasks were created (e.g. fix dt/reset),
+  //   rescale non-subsonic insertion counts which are proportional to dt
+
+  if (!subsonic && update->dt != dt) {
+    double dtratio = update->dt / dt;
+    for (int i = 0; i < ntask; i++) {
+      tasks[i].ntarget *= dtratio;
+      if (perspecies)
+        for (isp = 0; isp < nspecies; isp++) tasks[i].ntargetsp[isp] *= dtratio;
+      if (tasks[i].ntarget >= MAXSMALLINT)
+        error->one(FLERR,"Fix emit/face insertion count exceeds 32-bit int");
+    }
+  }
 
   dt = update->dt;
   int *species = particle->mixture[imix]->species;
@@ -1075,15 +1112,18 @@ void FixEmitFace::subsonic_grid()
       temp_thermal_cell = tsubsonic;
 
     } else {
-      nrho_cell = np * fnum / cinfo[icell].volume;
-      massrho_cell = masstot * fnum / cinfo[icell].volume;
+      nrho_cell = np * fnum * cinfo[icell].weight / cinfo[icell].volume;
+      massrho_cell = masstot * fnum * cinfo[icell].weight / cinfo[icell].volume;
       if (np > 1) {
         ke = mv[3]/np - (mv[0]*mv[0] + mv[1]*mv[1] + mv[2]*mv[2])/np/masstot;
         temp_thermal_cell = tprefactor * ke;
+        // thermal ke negligible vs total ke (all particles at COM velocity):
+        // ke is pure roundoff of either sign, treat cell as cold
+        if (ke <= 1.0e-10 * mv[3]/np) temp_thermal_cell = 0.0;
       } else temp_thermal_cell = particle->mixture[imix]->temp_thermal;
 
       press_cell = nrho_cell * boltz * temp_thermal_cell;
-      if (np) {
+      if (np && temp_thermal_cell > 0.0) {
         mass_cell = masstot / np;
         gamma_cell = gamma / np;
         soundspeed_cell = sqrt(gamma_cell*boltz*temp_thermal_cell / mass_cell);
@@ -1097,7 +1137,7 @@ void FixEmitFace::subsonic_grid()
         tempmax = MAX(tempmax,temp_thermal_cell);
       }
 
-      if (np)  {
+      if (np && massrho_cell*soundspeed_cell > 0.0)  {
         ndim = tasks[i].ndim;
         sign = tasks[i].normal[ndim];
         vstream[ndim] += sign *
@@ -1164,13 +1204,13 @@ void FixEmitFace::grow_task()
 void FixEmitFace::realloc_nspecies()
 {
   if (perspecies) {
-    for (int i = 0; i < ntask; i++) {
+    for (int i = 0; i < ntaskmax; i++) {
       delete [] tasks[i].ntargetsp;
       tasks[i].ntargetsp = new double[nspecies];
     }
   }
   if (subsonic_style == PONLY) {
-    for (int i = 0; i < ntask; i++) {
+    for (int i = 0; i < ntaskmax; i++) {
       delete [] tasks[i].vscale;
       tasks[i].vscale = new double[nspecies];
     }

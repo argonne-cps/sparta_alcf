@@ -245,11 +245,13 @@ void ComputeTvibGrid::init()
                "fix vibmode defined");
 
   int *groupsize = particle->mixture[imix]->groupsize;
-  for (int i = 0; i < ngroup; i++)
-    if ((modeflag == 0 && 2*groupsize[i] != nmap[i]) ||
-        (modeflag > 0  && 2*groupsize[i]*maxmode != nmap[i]))
+  for (int i = 0; i < ngroup; i++) {
+    int idx = (modeflag == 2) ? i*maxmode : i;
+    if ((modeflag == 0 && 2*groupsize[i] != nmap[idx]) ||
+        (modeflag > 0  && 2*groupsize[i]*maxmode != nmap[idx]))
       error->all(FLERR,"Number of species in compute tvib/grid "
                  "group has changed");
+  }
 
   if (modeflag > 0) index_vibmode = particle->find_custom((char *) "vibmode");
 
@@ -499,7 +501,7 @@ void ComputeTvibGrid::post_process_grid(int index, int /*nsample*/,
       evib = emap[2*imode];
       count = evib+1;
       for (isp = 0; isp < nsp; isp++) {
-        ispecies = groupspecies[index][isp];
+        ispecies = groupspecies[index / maxmode][isp];
         theta = species[ispecies].vibtemp[imode];
         if (theta == 0.0 || etally[icell][count] == 0.0) {
           tspecies_mode[isp][imode] = 0.0;
@@ -563,6 +565,6 @@ bigint ComputeTvibGrid::memory_usage()
 {
   bigint bytes;
   bytes = nglocal * sizeof(double);
-  bytes = ntally*nglocal * sizeof(double);
+  bytes += (bigint) ntally*nglocal * sizeof(double);
   return bytes;
 }

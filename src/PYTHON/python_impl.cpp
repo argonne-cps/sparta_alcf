@@ -112,7 +112,7 @@ void PythonImpl::command(int narg, char **arg)
     int ifunc = find(arg[0]);
     if (ifunc < 0) {
       char msg[128];
-      sprintf(msg, "Python invoke of unknown function: %s", arg[0]);
+      snprintf(msg, 128, "Python invoke of unknown function: %s", arg[0]);
       error->all(FLERR, msg);
     }
 
@@ -121,7 +121,7 @@ void PythonImpl::command(int narg, char **arg)
       str = input->variable->python_style(pfuncs[ifunc].ovarname, pfuncs[ifunc].name);
       if (!str) {
         char msg[128];
-        sprintf(msg,
+        snprintf(msg, 128,
                    "Python variable %s does not match variable %s "
                    "registered with Python function %s",
                    arg[0], pfuncs[ifunc].ovarname, pfuncs[ifunc].name);
@@ -160,7 +160,7 @@ void PythonImpl::command(int narg, char **arg)
         err = execute_file(arg[1]);
       else {
         char msg[128];
-        sprintf(msg, "Could not open python source file %s for processing", arg[1]);
+        snprintf(msg, 128, "Could not open python source file %s for processing", arg[1]);
         error->all(FLERR, msg);
       }
     }
@@ -188,7 +188,7 @@ void PythonImpl::command(int narg, char **arg)
       ninput = utils::inumeric(FLERR, arg[iarg + 1], false, sparta);
       if (ninput < 0) {
         char msg[128];
-        sprintf(msg, "Invalid number of python input arguments: %i", ninput);
+        snprintf(msg, 128, "Invalid number of python input arguments: %i", ninput);
         error->all(FLERR, msg);
       }
       iarg += 2;
@@ -209,7 +209,8 @@ void PythonImpl::command(int narg, char **arg)
     } else if (strcmp(arg[iarg], "length") == 0) {
       if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "python length", error);
       length_longstr = utils::inumeric(FLERR, arg[iarg + 1], false, sparta);
-      if (length_longstr <= 0) error->all(FLERR, "Invalid python return value length");
+      if (length_longstr <= 0 || length_longstr == MAXSMALLINT)
+        error->all(FLERR, "Invalid python return value length");
       iarg += 2;
     } else if (strcmp(arg[iarg], "file") == 0) {
       if (iarg+2 > narg) error->all(FLERR, "Invalid python file command");
@@ -225,7 +226,7 @@ void PythonImpl::command(int narg, char **arg)
       iarg++;
     } else {
       char msg[128];
-      sprintf(msg, "Unknown python command keyword: %s", arg[iarg]);
+      snprintf(msg, 128, "Unknown python command keyword: %s", arg[iarg]);
       error->all(FLERR, msg);
     }
   }
@@ -254,7 +255,7 @@ void PythonImpl::command(int narg, char **arg)
     if (fp == nullptr) {
       PyUtils::Print_Errors();
       char msg[128];
-      sprintf(msg, "Could not open Python file: %s", pyfile);
+      snprintf(msg, 128, "Could not open Python file: %s", pyfile);
       error->all(FLERR, msg);
     }
 
@@ -262,7 +263,7 @@ void PythonImpl::command(int narg, char **arg)
     if (err) {
       PyUtils::Print_Errors();
       char msg[128];
-      sprintf(msg, "Could not open Python file: %s", pyfile);
+      snprintf(msg, 128, "Could not open Python file: %s", pyfile);
       error->all(FLERR, msg);
     }
     fclose(fp);
@@ -272,7 +273,7 @@ void PythonImpl::command(int narg, char **arg)
     if (err) {
       PyUtils::Print_Errors();
       char msg[128];
-      sprintf(msg, "Could not process Python string: %s", herestr);
+      snprintf(msg, 128, "Could not process Python string: %s", herestr);
       error->all(FLERR, msg);
     }
   }
@@ -285,17 +286,18 @@ void PythonImpl::command(int narg, char **arg)
   if (!pFunc) {
     PyUtils::Print_Errors();
     char msg[128];
-    sprintf(msg, "Could not find Python function %s", pfuncs[ifunc].name);
+    snprintf(msg, 128, "Could not find Python function %s", pfuncs[ifunc].name);
     error->all(FLERR, msg);
   }
 
   if (!PyCallable_Check(pFunc)) {
     PyUtils::Print_Errors();
     char msg[128];
-    sprintf(msg, "Python function %s is not callable", pfuncs[ifunc].name);
+    snprintf(msg, 128, "Python function %s is not callable", pfuncs[ifunc].name);
     error->all(FLERR, msg);
   }
 
+  Py_XDECREF((PyObject *) pfuncs[ifunc].pFunc);
   pfuncs[ifunc].pFunc = (void *) pFunc;
 
   // clean-up input storage
@@ -322,7 +324,7 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
 
   if (!pArgs) {
     char msg[128];
-    sprintf(msg, "Could not prepare arguments for Python function %s", pfuncs[ifunc].name);
+    snprintf(msg, 128, "Could not prepare arguments for Python function %s", pfuncs[ifunc].name);
     error->all(FLERR, msg);
   }
 
@@ -333,11 +335,18 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
         str = input->variable->retrieve(pfuncs[ifunc].svalue[i]);
         if (!str) {
           char msg[128];
-          sprintf(msg, "Could not evaluate Python function %s input variable: %s",
+          snprintf(msg, 128, "Could not evaluate Python function %s input variable: %s",
                      pfuncs[ifunc].name, pfuncs[ifunc].svalue[i]);
           error->all(FLERR, msg);
         }
-        pValue = PY_INT_FROM_LONG(PY_LONG_FROM_STRING(str));
+        try {
+          pValue = PY_INT_FROM_LONG(PY_LONG_FROM_STRING(str));
+        } catch (std::exception &) {
+          char msg[128];
+          snprintf(msg, 128, "Python function %s input variable %s is not an integer",
+                   pfuncs[ifunc].name, pfuncs[ifunc].svalue[i]);
+          error->all(FLERR, msg);
+        }
       } else if (pfuncs[ifunc].ivarflag[i] == INTERNALVAR) {
         double value = input->variable->compute_equal(pfuncs[ifunc].internal_var[i]);
         pValue = PyLong_FromDouble(value);
@@ -349,11 +358,18 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
         str = input->variable->retrieve(pfuncs[ifunc].svalue[i]);
         if (!str) {
           char msg[128];
-          sprintf(msg, "Could not evaluate Python function %s input variable: %s",
+          snprintf(msg, 128, "Could not evaluate Python function %s input variable: %s",
                      pfuncs[ifunc].name, pfuncs[ifunc].svalue[i]);
           error->all(FLERR, msg);
         }
-        pValue = PyFloat_FromDouble(std::stod(str));
+        try {
+          pValue = PyFloat_FromDouble(std::stod(str));
+        } catch (std::exception &) {
+          char msg[128];
+          snprintf(msg, 128, "Python function %s input variable %s is not a number",
+                   pfuncs[ifunc].name, pfuncs[ifunc].svalue[i]);
+          error->all(FLERR, msg);
+        }
       } else if (pfuncs[ifunc].ivarflag[i] == INTERNALVAR) {
         double value = input->variable->compute_equal(pfuncs[ifunc].internal_var[i]);
         pValue = PyFloat_FromDouble(value);
@@ -365,7 +381,7 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
         str = input->variable->retrieve(pfuncs[ifunc].svalue[i]);
         if (!str) {
           char msg[128];
-          sprintf(msg, "Could not evaluate Python function %s input variable: %s",
+          snprintf(msg, 128, "Could not evaluate Python function %s input variable: %s",
                      pfuncs[ifunc].name, pfuncs[ifunc].svalue[i]);
           error->all(FLERR, msg);
         }
@@ -377,7 +393,7 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
       pValue = PyCapsule_New((void *)sparta, nullptr, nullptr);
     } else {
       char msg[128];
-      sprintf(msg, "Unsupported variable type: %i", itype);
+      snprintf(msg, 128, "Unsupported variable type: %i", itype);
       error->all(FLERR, msg);
     }
     PyTuple_SetItem(pArgs, i, pValue);
@@ -392,8 +408,8 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
   if (!pValue) {
     PyUtils::Print_Errors();
     char msg[128];
-    sprintf(msg, "Python evaluation of function %s failed", pfuncs[ifunc].name);
-    error->all(FLERR, msg);
+    snprintf(msg, 128, "Python evaluation of function %s failed", pfuncs[ifunc].name);
+    error->one(FLERR, msg);
   }
 
   // function returned a value
@@ -409,22 +425,32 @@ void PythonImpl::invoke_function(int ifunc, char *result, double *dvalue)
       if (dvalue) *dvalue = (double) PY_INT_AS_LONG(pValue);
       else {
         char value[128];
-        sprintf(value, "%ld", PY_INT_AS_LONG(pValue));
+        snprintf(value,sizeof(value), BIGINT_FORMAT, (bigint) PY_INT_AS_LONG(pValue));
         strncpy(result, value, Variable::VALUELENGTH - 1);
+        result[Variable::VALUELENGTH - 1] = '\0';
       }
     } else if (otype == DOUBLE) {
       if (dvalue) *dvalue = PyFloat_AsDouble(pValue);
       else {
         char value[128];
-        sprintf(value, "%.15g", PyFloat_AsDouble(pValue));
+        snprintf(value,sizeof(value), "%.15g", PyFloat_AsDouble(pValue));
         strncpy(result, value, Variable::VALUELENGTH - 1);
+        result[Variable::VALUELENGTH - 1] = '\0';
       }
     } else if (otype == STRING) {
       const char *pystr = PyUnicode_AsUTF8(pValue);
+      if (!pystr) {
+        PyUtils::Print_Errors();
+        char msg[128];
+        snprintf(msg, 128, "Python function %s did not return a string", pfuncs[ifunc].name);
+        error->one(FLERR, msg);
+      }
       if (pfuncs[ifunc].longstr)
         strncpy(pfuncs[ifunc].longstr, pystr, pfuncs[ifunc].length_longstr);
-      else
+      else {
         strncpy(result, pystr, Variable::VALUELENGTH - 1);
+        result[Variable::VALUELENGTH - 1] = '\0';
+      }
     }
   }
   Py_CLEAR(pValue);
@@ -532,6 +558,13 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
     nfunc++;
     pfuncs = (PyFunc *) memory->srealloc(pfuncs, nfunc * sizeof(struct PyFunc), "python:pfuncs");
     pfuncs[ifunc].name = utils::strdup(name);
+    pfuncs[ifunc].ninput = 0;
+    pfuncs[ifunc].itype = pfuncs[ifunc].ivarflag = pfuncs[ifunc].ivalue = nullptr;
+    pfuncs[ifunc].dvalue = nullptr;
+    pfuncs[ifunc].svalue = nullptr;
+    pfuncs[ifunc].internal_var = nullptr;
+    pfuncs[ifunc].ovarname = pfuncs[ifunc].longstr = nullptr;
+    pfuncs[ifunc].pFunc = nullptr;
   } else
     deallocate(ifunc);
 
@@ -542,7 +575,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
     error->all(FLERR, "Missing python format keyword");
   else if (format && ((int) strlen(format) != ninput + noutput)) {
     char msg[128];
-    sprintf(msg, "Input/output arguments (%i) and format characters (%zu) are inconsistent",
+    snprintf(msg, 128, "Input/output arguments (%i) and format characters (%zu) are inconsistent",
                (ninput + noutput), strlen(format));
     error->all(FLERR, msg);
   }
@@ -555,6 +588,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
   pfuncs[ifunc].dvalue = new double[ninput];
   pfuncs[ifunc].svalue = new char *[ninput];
   pfuncs[ifunc].internal_var = new int[ninput];
+  for (int i = 0; i < ninput; i++) pfuncs[ifunc].svalue[i] = nullptr;
 
   for (int i = 0; i < ninput; i++) {
     pfuncs[ifunc].svalue[i] = nullptr;
@@ -575,7 +609,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
         }
         if (!input->variable->internal_style(ivar)) {
           char str[128];
-          sprintf(str,"Variable %s for python command is invalid style",vname);
+          snprintf(str,sizeof(str),"Variable %s for python command is invalid style",vname);
           error->all(FLERR, str);
         }
       } else {
@@ -598,7 +632,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
         }
         if (!input->variable->internal_style(ivar)) {
           char str[128];
-          sprintf(str,"Variable %s for python command is invalid style",vname);
+          snprintf(str,sizeof(str),"Variable %s for python command is invalid style",vname);
           error->all(FLERR, str);
         }
       } else {
@@ -612,7 +646,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
         pfuncs[ifunc].svalue[i] = utils::strdup(istr[i] + 2);
       } else if (utils::strmatch(istr[i], "^iv_")) {
         char str[128];
-        sprintf(str,"Input argument %s cannot be internal variable with string format",istr[i]);
+        snprintf(str,sizeof(str),"Input argument %s cannot be internal variable with string format",istr[i]);
         error->all(FLERR, str);
       } else {
         pfuncs[ifunc].ivarflag[i] = 0;
@@ -625,7 +659,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
 
     } else {
       char msg[128];
-      sprintf(msg, "Invalid python format character: %i", type);
+      snprintf(msg, 128, "Invalid python format character: %i", type);
       error->all(FLERR, msg);
     }
   }
@@ -645,7 +679,7 @@ int PythonImpl::create_entry(char *name, int ninput, int noutput,
     pfuncs[ifunc].otype = STRING;
   else {
     char msg[128];
-    sprintf(msg, "Invalid python return format character: %i", type);
+    snprintf(msg, 128, "Invalid python return format character: %i", type);
     error->all(FLERR, msg);
   }
 
@@ -696,11 +730,19 @@ void PythonImpl::deallocate(int i)
   delete[] pfuncs[i].ivarflag;
   delete[] pfuncs[i].ivalue;
   delete[] pfuncs[i].dvalue;
-  for (int j = 0; j < pfuncs[i].ninput; j++) delete[] pfuncs[i].svalue[j];
+  if (pfuncs[i].svalue)
+    for (int j = 0; j < pfuncs[i].ninput; j++) delete[] pfuncs[i].svalue[j];
   delete[] pfuncs[i].svalue;
   delete[] pfuncs[i].internal_var;
   delete[] pfuncs[i].ovarname;
   delete[] pfuncs[i].longstr;
+
+  pfuncs[i].ninput = 0;
+  pfuncs[i].itype = pfuncs[i].ivarflag = pfuncs[i].ivalue = nullptr;
+  pfuncs[i].dvalue = nullptr;
+  pfuncs[i].svalue = nullptr;
+  pfuncs[i].internal_var = nullptr;
+  pfuncs[i].ovarname = pfuncs[i].longstr = nullptr;
 }
 
 /* ------------------------------------------------------------------ */

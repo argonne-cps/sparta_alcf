@@ -24,6 +24,8 @@ using namespace SPARTA_NS;
 enum{NONE,DISCRETE,SMOOTH};            // several files
 enum{INT,DOUBLE};                      // several files
 
+#define MAXRESTARTSTR 65536     // max length of a name string in restart file
+
 // per particle custom attributes
 
 /* ----------------------------------------------------------------------
@@ -156,7 +158,7 @@ void Particle::grow_custom(int index, int nold, int nnew)
       int **iarray = eiarray[ewhich[index]];
       memory->grow(iarray,nnew,esize[index],"particle:eiarray");
       if (iarray)
-        memset(&iarray[nold][0],0,(nnew-nold)*esize[index]*sizeof(int));
+        memset(&iarray[nold][0],0,(bigint) (nnew-nold)*esize[index]*sizeof(int));
       eiarray[ewhich[index]] = iarray;
     }
 
@@ -170,7 +172,7 @@ void Particle::grow_custom(int index, int nold, int nnew)
       double **darray = edarray[ewhich[index]];
       memory->grow(darray,nnew,esize[index],"particle:edarray");
       if (darray)
-        memset(&darray[nold][0],0,(nnew-nold)*esize[index]*sizeof(double));
+        memset(&darray[nold][0],0,(bigint) (nnew-nold)*esize[index]*sizeof(double));
       edarray[ewhich[index]] = darray;
     }
   }
@@ -185,6 +187,7 @@ void Particle::grow_custom(int index, int nold, int nnew)
 
 void Particle::remove_custom(int index)
 {
+  if (index < 0 || index >= ncustom) return;
   if (!ename || !ename[index]) return;
 
   delete [] ename[index];
@@ -365,8 +368,13 @@ void Particle::read_restart_custom(FILE *fp)
   // will be incremented as add_custom() for each nactive
 
   int nactive;
-  if (me == 0) tmp = fread(&nactive,sizeof(int),1,fp);
+  if (me == 0) {
+    tmp = fread(&nactive,sizeof(int),1,fp);
+    if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+  }
   MPI_Bcast(&nactive,1,MPI_INT,0,world);
+  if (nactive < 0)
+    error->all(FLERR,"Invalid custom particle attribute count in restart file");
   if (nactive == 0) return;
 
   // order that custom vectors/arrays are in restart file
@@ -376,15 +384,32 @@ void Particle::read_restart_custom(FILE *fp)
   char *name;
 
   for (int i = 0; i < nactive; i++) {
-    if (me == 0) tmp = fread(&n,sizeof(int),1,fp);
+    if (me == 0) {
+      tmp = fread(&n,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&n,1,MPI_INT,0,world);
+    if (n <= 0 || n > MAXRESTARTSTR)
+      error->all(FLERR,"Invalid string length in restart file");
     name = new char[n];
-    if (me == 0) tmp = fread(name,sizeof(char),n,fp);
+    if (me == 0) {
+      tmp = fread(name,sizeof(char),n,fp);
+      if (tmp != n) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(name,n,MPI_CHAR,0,world);
-    if (me == 0) tmp = fread(&type,sizeof(int),1,fp);
+    name[n-1] = '\0';
+    if (me == 0) {
+      tmp = fread(&type,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&type,1,MPI_INT,0,world);
-    if (me == 0) tmp = fread(&size,sizeof(int),1,fp);
+    if (me == 0) {
+      tmp = fread(&size,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&size,1,MPI_INT,0,world);
+    if ((type != INT && type != DOUBLE) || size < 0)
+      error->all(FLERR,"Invalid custom particle attribute in restart file");
 
     // create the custom attribute
 

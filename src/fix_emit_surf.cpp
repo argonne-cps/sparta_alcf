@@ -38,11 +38,12 @@ using namespace SPARTA_NS;
 using namespace MathConst;
 
 enum{PKEEP,PINSERT,PDONE,PDISCARD,PENTRY,PEXIT,PSURF};   // several files
-enum{NOSUBSONIC,PTBOTH,PONLY};
+enum{NOSUBSONIC,PTBOTH,PONLY,MFLOW};
 enum{FLOW,CONSTANT,VARIABLE};
 enum{INT,DOUBLE};                                        // several files
 
 #define DELTATASK 256
+#define SMALL 1.0e-6
 #define TEMPLIMIT 1.0e5
 
 /* ---------------------------------------------------------------------- */
@@ -70,6 +71,9 @@ FixEmitSurf::FixEmitSurf(SPARTA *sparta, int narg, char **arg) :
   subsonic = 0;
   subsonic_style = NOSUBSONIC;
   subsonic_warning = 0;
+  nspecies = 0;
+  subsonic_window = 0;
+  nmodekeyword = 0;
   twopass = 0;
   max_npoint = 0;
 
@@ -99,8 +103,29 @@ FixEmitSurf::FixEmitSurf(SPARTA *sparta, int narg, char **arg) :
       speed_custom_flag || fractions_custom_flag) custom_any = 1;
   if (custom_any && npmode != FLOW)
     error->all(FLERR,"Cannot use fix emit/surf with n != 0 and custom options");
-  if (custom_any && subsonic)
+  if (custom_any && subsonic_style == MFLOW)
+    error->all(FLERR,"Cannot use fix emit/surf with mflow and custom options");
+  else if (custom_any && subsonic)
     error->all(FLERR,"Cannot use fix emit/surf with subsonic and custom options");
+
+  // subsonic and mflow both set subsonic_style, so only one may be used
+  // otherwise the last keyword parsed would silently win
+
+  if (nmodekeyword > 1)
+    error->all(FLERR,"Cannot use fix emit/surf subsonic and mflow together");
+
+  if (subsonic_style == MFLOW) {
+    if (npmode != FLOW)
+      error->all(FLERR,
+                 "Cannot use fix emit/surf mflow with n a constant or variable");
+
+    // insertions rejected by the region are not resampled, so the realized
+    // mass flow rate would fall below the requested value by the uncovered
+    // fraction of the emitting area
+
+    if (region)
+      error->all(FLERR,"Cannot use fix emit/surf mflow with a region");
+  }
 
   if (custom_any) flag_custom_surf_changed = 1;
 
@@ -190,6 +215,11 @@ void FixEmitSurf::init()
   soundspeed_mixture = sqrt(avegamma * update->boltz *
                             particle->mixture[imix]->temp_thermal / avemass);
 
+  // mean mass of an inserted particle when the species is drawn from the
+  // mixture fractions, i.e. for perspecies no; used by mflow_grid()
+
+  avemass_mixture = avemass;
+
   // magvstream = magnitude of mxiture vstream vector
   // norm_vstream = unit vector in stream direction
 
@@ -268,35 +298,6 @@ void FixEmitSurf::init()
                  "with columns = # of species in mixture");
   }
 
-  // if custom fractions is set, reset any fractions which are less than zero
-  // do this for owned custom surfs, grid_changed() will propagate to nlocal+nghost surfs
-
-  if (fractions_custom_flag) {
-    double **fractions = surf->edarray[surf->ewhich[fractions_custom_index]];
-
-    int isp,nunset;
-    double sum,newfrac;
-
-    int nsown = surf->nown;
-    for (int i = 0; i < nsown; i++) {
-      nunset = 0;
-      sum = 0.0;
-      for (isp = 0; isp < nspecies; isp++) {
-        if (fractions[i][isp] >= 0.0) sum += fractions[i][isp];
-        else nunset++;
-      }
-
-      if (nunset == 0) {
-        if (sum != 1.0) error->all(FLERR,"Fix emit/surf custom fractions do not sum to 1.0");
-      } else {
-        newfrac = (1.0 - sum) / nunset;
-        for (isp = 0; isp < nspecies; isp++) {
-          if (fractions[i][isp] < 0.0) fractions[i][isp] = newfrac;
-        }
-      }
-    }
-  }
-
   // create tasks for all grid cells
 
   grid_changed();
@@ -322,8 +323,15 @@ void FixEmitSurf::grid_changed()
     surf->spread_custom(vstream_custom_index);
   if (speed_custom_flag && surf->estatus[speed_custom_index] == 0)
     surf->spread_custom(speed_custom_index);
-  if (fractions_custom_flag && surf->estatus[fractions_custom_index] == 0)
+  // for custom fractions, owned values which are new (not yet spread)
+  //   are first checked and any negative values reset, see reset_fractions()
+  // this happens on the first init(), after a restart, after a rebalance
+  //   of distributed surfs, and after a fix custom changes the values
+
+  if (fractions_custom_flag && surf->estatus[fractions_custom_index] == 0) {
+    reset_fractions();
     surf->spread_custom(fractions_custom_index);
+  }
 
   // create tasks for grid cell / surf pairs
 
@@ -343,12 +351,16 @@ void FixEmitSurf::grid_changed()
     double **fractions = surf->edarray_local[surf->ewhich[fractions_custom_index]];
     int isp;
 
+    // set final cummulative value to exactly 1.0, same as Mixture does,
+    //   so roundoff in the sum cannot leave a gap a random number falls in
+
     for (int isurf = 0; isurf < nslocal; isurf++) {
       for (isp = 0; isp < nspecies; isp++) {
         if (isp) cummulative_custom[isurf][isp] =
                    cummulative_custom[isurf][isp-1] + fractions[isurf][isp];
         else cummulative_custom[isurf][isp] = fractions[isurf][isp];
       }
+      if (nspecies) cummulative_custom[isurf][nspecies-1] = 1.0;
     }
   }
 
@@ -377,6 +389,62 @@ void FixEmitSurf::grid_changed()
 void FixEmitSurf::custom_surf_changed()
 {
   grid_changed();
+}
+
+/* ----------------------------------------------------------------------
+   check and reset owned values of custom per-surf fractions array
+   called by grid_changed() when owned values are new,
+     i.e. before they are spread to nlocal+nghost surfs
+   for each owned surf, fractions must sum to 1.0, except that
+     any fractions < 0.0 are reset to an equal portion of the unset remainder
+   use a small tolerance when checking the sum against 1.0, so that
+     fractions which were reset by a previous call, or read from a restart file,
+     are not rejected due to floating-point roundoff in the sum,
+     which is more likely as the number of species grows
+------------------------------------------------------------------------- */
+
+void FixEmitSurf::reset_fractions()
+{
+  // nspecies is not set until init(), do nothing if grid_changed()
+  //   is invoked before then, init() will invoke it again
+
+  if (nspecies == 0) return;
+
+  double **fractions = surf->edarray[surf->ewhich[fractions_custom_index]];
+
+  int isp,nunset;
+  double sum,newfrac;
+
+  // flag errors locally so that error->all() is invoked by all procs,
+  //   a bad value may be owned by only some of them
+
+  int flag = 0;
+  int nsown = surf->nown;
+  for (int i = 0; i < nsown; i++) {
+    nunset = 0;
+    sum = 0.0;
+    for (isp = 0; isp < nspecies; isp++) {
+      if (fractions[i][isp] >= 0.0) sum += fractions[i][isp];
+      else nunset++;
+    }
+
+    if (nunset == 0) {
+      if (fabs(sum-1.0) > SMALL) flag = MAX(flag,1);
+    } else {
+      if (sum > 1.0 + SMALL) flag = 2;
+      newfrac = MAX(0.0,(1.0 - sum) / nunset);
+      for (isp = 0; isp < nspecies; isp++) {
+        if (fractions[i][isp] < 0.0) fractions[i][isp] = newfrac;
+      }
+    }
+  }
+
+  int flagall;
+  MPI_Allreduce(&flag,&flagall,1,MPI_INT,MPI_MAX,world);
+  if (flagall == 2)
+    error->all(FLERR,"Fix emit/surf custom fractions sum to more than 1.0");
+  if (flagall == 1)
+    error->all(FLERR,"Fix emit/surf custom fractions do not sum to 1.0");
 }
 
 /* ----------------------------------------------------------------------
@@ -622,6 +690,13 @@ void FixEmitSurf::create_task(int icell)
     tasks[ntask].vstream[1] = vstream[1];
     tasks[ntask].vstream[2] = vstream[2];
 
+    // seed the time-average accumulator with the mixture value
+    // NOTE: tasks are rebuilt on grid adapt/balance, which restarts the average
+
+    tasks[ntask].vcom[0] = vstream[0];
+    tasks[ntask].vcom[1] = vstream[1];
+    tasks[ntask].vcom[2] = vstream[2];
+
     // increment task counter
 
     ntask++;
@@ -634,6 +709,24 @@ void FixEmitSurf::create_task(int icell)
 
 void FixEmitSurf::perform_task()
 {
+  // if global timestep was reset since tasks were created (e.g. fix dt/reset),
+  //   rescale non-subsonic FLOW insertion counts which are proportional to dt
+  // for n = constant or variable, ntarget is an area fraction, not dt dependent
+
+  if (!subsonic && npmode == FLOW && update->dt != dt) {
+    double dtratio = update->dt / dt;
+    for (int i = 0; i < ntask; i++) {
+      tasks[i].ntarget *= dtratio;
+      if (perspecies)
+        for (int isp = 0; isp < nspecies; isp++)
+          tasks[i].ntargetsp[isp] *= dtratio;
+      if (tasks[i].ntarget >= MAXSMALLINT)
+        error->one(FLERR,"Fix emit/surf insertion count exceeds 32-bit int");
+    }
+  }
+
+  dt = update->dt;
+
   if (!twopass) perform_task_onepass();
   else perform_task_twopass();
 }
@@ -710,7 +803,8 @@ void FixEmitSurf::perform_task_onepass()
     magvstream = tasks[i].magvstream;
     vstream = tasks[i].vstream;
 
-    if (subsonic_style == PONLY || temp_custom_flag) vscale = tasks[i].vscale;
+    if (subsonic_style == PONLY || subsonic_style == MFLOW || temp_custom_flag)
+      vscale = tasks[i].vscale;
     else vscale = particle->mixture[imix]->vscale;
     if (normalflag) indot = magvstream;
     else indot = vstream[0]*normal[0] + vstream[1]*normal[1] + vstream[2]*normal[2];
@@ -826,6 +920,9 @@ void FixEmitSurf::perform_task_onepass()
       if (npmode == FLOW) ntarget = tasks[i].ntarget;
       else if (npmode == CONSTANT) ntarget = np * tasks[i].ntarget;
       else if (npmode == VARIABLE) ntarget = npcurrent * tasks[i].ntarget;
+      if (ntarget >= (double) MAXSMALLINT)
+        error->one(FLERR,"Fix emit/surf insertion count per task "
+                   "exceeds 2^31");
       ninsert = static_cast<int> (ntarget + random->uniform());
 
       // loop over ninsert for all species
@@ -1007,6 +1104,9 @@ void FixEmitSurf::perform_task_twopass()
       if (npmode == FLOW) ntarget = tasks[i].ntarget;
       else if (npmode == CONSTANT) ntarget = np * tasks[i].ntarget;
       else if (npmode == VARIABLE) ntarget = npcurrent * tasks[i].ntarget;
+      if (ntarget >= (double) MAXSMALLINT)
+        error->one(FLERR,"Fix emit/surf insertion count per task "
+                   "exceeds 2^31");
       ninsert = static_cast<int> (ntarget + random->uniform());
       ninsert_values[i][0] = ninsert;
     }
@@ -1027,7 +1127,8 @@ void FixEmitSurf::perform_task_twopass()
     magvstream = tasks[i].magvstream;
     vstream = tasks[i].vstream;
 
-    if (subsonic_style == PONLY || temp_custom_flag) vscale = tasks[i].vscale;
+    if (subsonic_style == PONLY || subsonic_style == MFLOW || temp_custom_flag)
+      vscale = tasks[i].vscale;
     else vscale = particle->mixture[imix]->vscale;
     if (normalflag) indot = magvstream;
     else indot = vstream[0]*normal[0] + vstream[1]*normal[1] + vstream[2]*normal[2];
@@ -1250,7 +1351,8 @@ void FixEmitSurf::subsonic_inflow()
   // if needed sort particles for grid cells with tasks
 
   if (!particle->sorted) subsonic_sort();
-  subsonic_grid();
+  if (subsonic_style == MFLOW) mflow_grid();
+  else subsonic_grid();
 
   // recalculate particle insertion counts for each task
   // recompute mixture vscale, since depends on temp_thermal
@@ -1378,7 +1480,7 @@ void FixEmitSurf::subsonic_grid()
   double nrho_cell,massrho_cell,temp_thermal_cell,press_cell;
   double mass_cell,gamma_cell,soundspeed_cell,vsmag;
   double mv[4];
-  double *v,*vstream,*vscale,*normal;
+  double *v,*vstream,*vcom,*vscale,*normal;
 
   Surf::Line *lines = surf->lines;
   Surf::Tri *tris = surf->tris;
@@ -1423,26 +1525,47 @@ void FixEmitSurf::subsonic_grid()
     // if sound speed = 0.0 due to <= 1 particle in cell or
     //   all particles having COM velocity, set via mixture properties
 
+    // vcom = cell COM velocity, optionally time-averaged (window > 0)
+    // acoef = 1.0 for window = 0, which reproduces the instantaneous value
+    // the average is kept in vcom, not vstream, so the PONLY pressure
+    //   correction added below is applied once and not integrated over steps
+
+    double acoef = 1.0;
+    if (subsonic_window > 0) acoef = 1.0 / (subsonic_window + 1.0);
+
+    double vnew[3];
+    if (np && masstot > 0.0) {
+      vnew[0] = mv[0] / masstot;
+      vnew[1] = mv[1] / masstot;
+      vnew[2] = mv[2] / masstot;
+    } else vnew[0] = vnew[1] = vnew[2] = 0.0;
+
+    vcom = tasks[i].vcom;
+    vcom[0] = acoef*vnew[0] + (1.0-acoef)*vcom[0];
+    vcom[1] = acoef*vnew[1] + (1.0-acoef)*vcom[1];
+    vcom[2] = acoef*vnew[2] + (1.0-acoef)*vcom[2];
+
     vstream = tasks[i].vstream;
-    if (np) {
-      vstream[0] = mv[0] / masstot;
-      vstream[1] = mv[1] / masstot;
-      vstream[2] = mv[2] / masstot;
-    } else vstream[0] = vstream[1] = vstream[2] = 0.0;
+    vstream[0] = vcom[0];
+    vstream[1] = vcom[1];
+    vstream[2] = vcom[2];
 
     if (subsonic_style == PTBOTH) {
       tasks[i].nrho = nsubsonic;
       temp_thermal_cell = tsubsonic;
 
     } else {
-      nrho_cell = np * fnum / cinfo[icell].volume;
-      massrho_cell = masstot * fnum / cinfo[icell].volume;
+      nrho_cell = np * fnum * cinfo[icell].weight / cinfo[icell].volume;
+      massrho_cell = masstot * fnum * cinfo[icell].weight / cinfo[icell].volume;
       if (np > 1) {
         ke = mv[3]/np - (mv[0]*mv[0] + mv[1]*mv[1] + mv[2]*mv[2])/np/masstot;
         temp_thermal_cell = tprefactor * ke;
+        // thermal ke negligible vs total ke (all particles at COM velocity):
+        // ke is pure roundoff of either sign, treat cell as cold
+        if (ke <= 1.0e-10 * mv[3]/np) temp_thermal_cell = 0.0;
       } else temp_thermal_cell = particle->mixture[imix]->temp_thermal;
       press_cell = nrho_cell * boltz * temp_thermal_cell;
-      if (np) {
+      if (np && temp_thermal_cell > 0.0) {
         mass_cell = masstot / np;
         gamma_cell = gamma / np;
         soundspeed_cell = sqrt(gamma_cell*boltz*temp_thermal_cell / mass_cell);
@@ -1468,7 +1591,7 @@ void FixEmitSurf::subsonic_grid()
         else normal = norm_vstream;
       }
 
-      if (np) {
+      if (np && massrho_cell*soundspeed_cell > 0.0) {
         vsmag = (psubsonic - press_cell) / (massrho_cell*soundspeed_cell);
         vstream[0] += vsmag*normal[0];
         vstream[1] += vsmag*normal[1];
@@ -1491,6 +1614,138 @@ void FixEmitSurf::subsonic_grid()
 
   if (!subsonic_warning)
     subsonic_warning = subsonic_temperature_check(temp_exceed_flag,tempmax);
+}
+
+/* ----------------------------------------------------------------------
+   mass-flow inlet: choose a single global number density nrho_mflow each
+   step so the expected total inserted mass rate equals the target mflow
+   the per-task insertion count is linear in nrho, so
+     expected_mass_per_step = nrho * dt * S
+     S = sum over tasks of area * sum over species of mol_inflow() * mass
+   setting it equal to mflow*dt gives nrho_mflow = mflow / S
+   S is built from the true clipped emit area (tasks[i].area) and the actual
+   Maxwellian inflow flux (mol_inflow), then summed across procs - so the
+   realized rate is independent of geometry, of the surface mesh resolution,
+   and of any user-supplied inlet area (there is none)
+   dt and fnum cancel between the target and the insertion count; the cell
+   weight also cancels, since ntargetsp carries a 1/weight factor while each
+   inserted particle represents fnum*weight molecules - so no weight here
+   the per-species mass weighting depends on how species are chosen:
+     perspecies yes -> each species inserted per its own flux -> weight by mass
+     perspecies no  -> one species drawn from the mixture fractions -> the
+                       mean inserted mass is the fraction-weighted mean mass
+------------------------------------------------------------------------- */
+
+void FixEmitSurf::mflow_grid()
+{
+  int ip,np,icell,ispecies,isp;
+  double mass,masstot,indot,flux,acoef;
+  double mv[3],vnew[3];
+  double *v,*vstream,*vcom,*vscale,*normal;
+
+  Surf::Line *lines = surf->lines;
+  Surf::Tri *tris = surf->tris;
+
+  Grid::ChildInfo *cinfo = grid->cinfo;
+  Particle::OnePart *particles = particle->particles;
+  int *next = particle->next;
+  Particle::Species *species = particle->species;
+  int *mspecies = particle->mixture[imix]->species;
+  double boltz = update->boltz;
+
+  // per-species vscale at the fixed inlet temperature is task-independent,
+  // so compute it once per call instead of once per task
+
+  double *vscale_mflow = new double[nspecies];
+  for (isp = 0; isp < nspecies; isp++)
+    vscale_mflow[isp] = sqrt(2.0 * boltz * tmflow / species[mspecies[isp]].mass);
+
+  // acoef = 1.0 (window = 0) -> vcom = current cell COM velocity
+
+  acoef = 1.0;
+  if (subsonic_window > 0) acoef = 1.0 / (subsonic_window + 1.0);
+
+  // one pass: per-task vstream from the (optionally averaged) cell COM,
+  // fixed inlet temps and vscale, and the S accumulation
+
+  double S_me = 0.0;
+
+  for (int i = 0; i < ntask; i++) {
+    icell = tasks[i].pcell;
+    np = cinfo[icell].count;
+
+    mv[0] = mv[1] = mv[2] = 0.0;
+    masstot = 0.0;
+    ip = cinfo[icell].first;
+    while (ip >= 0) {
+      ispecies = particles[ip].ispecies;
+      mass = species[ispecies].mass;
+      v = particles[ip].v;
+      mv[0] += mass*v[0];
+      mv[1] += mass*v[1];
+      mv[2] += mass*v[2];
+      masstot += mass;
+      ip = next[ip];
+    }
+
+    if (np && masstot > 0.0) {
+      vnew[0] = mv[0]/masstot;
+      vnew[1] = mv[1]/masstot;
+      vnew[2] = mv[2]/masstot;
+    } else vnew[0] = vnew[1] = vnew[2] = 0.0;
+
+    vcom = tasks[i].vcom;
+    vcom[0] = acoef*vnew[0] + (1.0-acoef)*vcom[0];
+    vcom[1] = acoef*vnew[1] + (1.0-acoef)*vcom[1];
+    vcom[2] = acoef*vnew[2] + (1.0-acoef)*vcom[2];
+
+    vstream = tasks[i].vstream;
+    vstream[0] = vcom[0];
+    vstream[1] = vcom[1];
+    vstream[2] = vcom[2];
+
+    tasks[i].temp_thermal = tmflow;
+    tasks[i].temp_rot = tasks[i].temp_vib = tmflow;
+
+    vscale = tasks[i].vscale;   // allocated for subsonic_style MFLOW
+    for (isp = 0; isp < nspecies; isp++) vscale[isp] = vscale_mflow[isp];
+
+    // indot identical to the subsonic_inflow tail and perform_task
+
+    if (normalflag) indot = magvstream;
+    else if (dimension == 2) {
+      normal = lines[tasks[i].isurf].norm;
+      indot = vstream[0]*normal[0] + vstream[1]*normal[1];
+    } else {
+      normal = tris[tasks[i].isurf].norm;
+      indot = vstream[0]*normal[0] + vstream[1]*normal[1] +
+        vstream[2]*normal[2];
+    }
+
+    // mass weighting depends on how perform_task picks the species
+
+    double fluxmass = 0.0;
+    for (isp = 0; isp < nspecies; isp++) {
+      flux = mol_inflow(indot,vscale_mflow[isp],fraction[isp]);
+      if (perspecies) fluxmass += flux * species[mspecies[isp]].mass;
+      else fluxmass += flux * avemass_mixture;
+    }
+
+    S_me += fluxmass * tasks[i].area;
+  }
+
+  delete [] vscale_mflow;
+
+  double S;
+  MPI_Allreduce(&S_me,&S,1,MPI_DOUBLE,MPI_SUM,world);
+
+  // global number density that makes expected inserted mass rate = mflow
+  // S == 0 (no inflow on any proc) -> insert nothing this step, self-corrects
+
+  double nrho_mflow = 0.0;
+  if (S > 0.0) nrho_mflow = mflow / S;
+
+  for (int i = 0; i < ntask; i++) tasks[i].nrho = nrho_mflow;
 }
 
 /* ----------------------------------------------------------------------
@@ -1520,7 +1775,7 @@ void FixEmitSurf::grow_task()
       tasks[i].ntargetsp = NULL;
   }
 
-  if (subsonic_style == PONLY || temp_custom_flag) {
+  if (subsonic_style == PONLY || subsonic_style == MFLOW || temp_custom_flag) {
     for (int i = oldmax; i < ntaskmax; i++)
       tasks[i].vscale = new double[nspecies];
   } else {
@@ -1541,17 +1796,31 @@ void FixEmitSurf::grow_task()
 void FixEmitSurf::realloc_nspecies()
 {
   if (perspecies) {
-    for (int i = 0; i < ntask; i++) {
+    for (int i = 0; i < ntaskmax; i++) {
       delete [] tasks[i].ntargetsp;
       tasks[i].ntargetsp = new double[nspecies];
     }
   }
-  if (subsonic_style == PONLY || temp_custom_flag) {
-    for (int i = 0; i < ntask; i++) {
+  if (subsonic_style == PONLY || subsonic_style == MFLOW || temp_custom_flag) {
+    for (int i = 0; i < ntaskmax; i++) {
       delete [] tasks[i].vscale;
       tasks[i].vscale = new double[nspecies];
     }
   }
+}
+
+/* ----------------------------------------------------------------------
+   process the optional "window N" sub-keyword of subsonic and mflow
+   sets subsonic_window, returns # of args consumed (0 or 2)
+------------------------------------------------------------------------- */
+
+int FixEmitSurf::option_window(int narg, char **arg)
+{
+  if (narg < 1 || strcmp(arg[0],"window") != 0) return 0;
+  if (2 > narg) error->all(FLERR,"Illegal fix emit/surf command");
+  subsonic_window = input->inumeric(FLERR,arg[1]);
+  if (subsonic_window < 0) error->all(FLERR,"Illegal fix emit/surf command");
+  return 2;
 }
 
 /* ----------------------------------------------------------------------
@@ -1566,6 +1835,7 @@ int FixEmitSurf::option(int narg, char **arg)
     if (strstr(arg[1],"v_") == arg[1]) {
       npmode = VARIABLE;
       int n = strlen(&arg[1][2]) + 1;
+      delete [] npstr;
       npstr = new char[n];
       strcpy(npstr,&arg[1][2]);
     } else {
@@ -1588,6 +1858,7 @@ int FixEmitSurf::option(int narg, char **arg)
   if (strcmp(arg[0],"subsonic") == 0) {
     if (3 > narg) error->all(FLERR,"Illegal fix emit/surf command");
     subsonic = 1;
+    nmodekeyword++;
     subsonic_style = PTBOTH;
     psubsonic = input->numeric(FLERR,arg[1]);
     if (psubsonic < 0.0) error->all(FLERR,"Illegal fix emit/surf command");
@@ -1598,7 +1869,29 @@ int FixEmitSurf::option(int narg, char **arg)
         error->all(FLERR,"Subsonic temperature cannot be <= 0.0");
       nsubsonic = psubsonic / (update->boltz * tsubsonic);
     }
-    return 3;
+    return 3 + option_window(narg-3,&arg[3]);
+  }
+
+  if (strcmp(arg[0],"mflow") == 0) {
+    if (3 > narg) error->all(FLERR,"Illegal fix emit/surf command");
+
+    // mflow is a subsonic_style, so it reuses the subsonic dispatch and the
+    // per-task vscale machinery; mflow_grid() sets nrho/temps
+
+    subsonic = 1;
+    nmodekeyword++;
+    subsonic_style = MFLOW;
+
+    // target mass flow rate (mass/time) and fixed inlet temperature
+    // inlet area is NOT a user argument: it is the true clipped emit area
+
+    mflow = input->numeric(FLERR,arg[1]);
+    if (mflow < 0.0) error->all(FLERR,"Illegal fix emit/surf command");
+    tmflow = input->numeric(FLERR,arg[2]);
+    if (tmflow <= 0.0)
+      error->all(FLERR,"Fix emit/surf mflow temperature must be > 0.0");
+
+    return 3 + option_window(narg-3,&arg[3]);
   }
 
   if (strcmp(arg[0],"twopass") == 0) {

@@ -1,6 +1,6 @@
 /* ----------------------------------------------------------------------
    SPARTA - Stochastic PArallel Rarefied-gas Time-accurate Analyzer
-   http://sparta.sandia.gov
+   https://sparta.github.io
    Steve Plimpton, sjplimp@gmail.com, Michael Gallis, magalli@sandia.gov
    Sandia National Laboratories
 
@@ -45,6 +45,7 @@ ComputeGasReactionGrid::ComputeGasReactionGrid(SPARTA *sparta, int narg, char **
 
   selectlist = NULL;
   reaction2col = NULL;
+  nlist_define = react->nlist;
 
   if (strcmp(arg[4],"all") == 0) {
     if (narg != 5) error->all(FLERR,"Illegal compute gas/reaction/grid command");
@@ -113,6 +114,14 @@ ComputeGasReactionGrid::~ComputeGasReactionGrid()
 
 void ComputeGasReactionGrid::init()
 {
+  // ncol and reaction2col were sized from react->nlist at construction,
+  //   a re-issued react command with more reactions would index them
+  //   out of bounds; fewer reactions, or none (react none), are safe
+
+  if (mode != ALL && react && react->nlist > nlist_define)
+    error->all(FLERR,"Compute gas/reaction/grid reactions changed "
+               "since compute was defined");
+
   reallocate();
 }
 
@@ -135,7 +144,7 @@ void ComputeGasReactionGrid::clear()
 {
   cinfo = grid->cinfo;
   if (ncol == 0) memset(vector_grid,0,nglocal*sizeof(double));
-  else if (nglocal) memset(&array_grid[0][0],0,nglocal*ncol*sizeof(double));
+  else if (nglocal) memset(&array_grid[0][0],0,(bigint) nglocal*ncol*sizeof(double));
 }
 
 /* ----------------------------------------------------------------------
@@ -208,7 +217,7 @@ void ComputeGasReactionGrid::reallocate()
   //   would need to implement (un)pack_grid_one() to avoid this
 
   if (ncol == 0) memset(vector_grid,0,nglocal*sizeof(double));
-  else if (nglocal) memset(&array_grid[0][0],0,nglocal*ncol*sizeof(double));
+  else if (nglocal) memset(&array_grid[0][0],0,(bigint) nglocal*ncol*sizeof(double));
 }
 
 /* ----------------------------------------------------------------------
@@ -219,6 +228,6 @@ bigint ComputeGasReactionGrid::memory_usage()
 {
   bigint bytes = 0;
   if (ncol == 0) bytes += nglocal * sizeof(double);    // vector_grid
-  else bytes += nglocal * ncol * sizeof(double);       // array_grid
+  else bytes += (bigint) nglocal * ncol * sizeof(double);  // array_grid
   return bytes;
 }

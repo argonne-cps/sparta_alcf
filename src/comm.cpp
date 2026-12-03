@@ -183,14 +183,26 @@ int Comm::migrate_particles(int nmigrate, int *plist)
 
   // compress my list of particles
 
-  // for optimized particle moves, call compress_reactions rather than
-  //  compress_migrate since mlist is not guaranteed to be in ascending
-  //  order
+  // compress_migrate() requires ascending indices, compress_reactions() does
+  //   not but is more expensive and leaves the surviving particles in a
+  //   different order
+  // the optimized move appends from two places in its particle loop, so test
+  //   the list rather than assume either way.  keying off optmove_flag instead
+  //   would take the compress_reactions() path on every step of an optimized
+  //   run, even though a serial loop over particles emits ascending indices,
+  //   and the reordering that follows makes "optmove yes" and "optmove no"
+  //   consume the collision RNG differently -- which costs the ability to
+  //   validate the fast path against the standard move
 
-  if (update->optmove_flag)
-    particle->compress_reactions(nmigrate,plist);
-  else
-    particle->compress_migrate(nmigrate,plist);
+  int ascending = 1;
+  for (i = 1; i < nmigrate; i++)
+    if (plist[i] <= plist[i-1]) {
+      ascending = 0;
+      break;
+    }
+
+  if (ascending) particle->compress_migrate(nmigrate,plist);
+  else particle->compress_reactions(nmigrate,plist);
 
   int ncompress = particle->nlocal;
 
@@ -252,7 +264,8 @@ void Comm::migrate_cells(int nmigrate)
   if (update->have_mem_limit())
     return migrate_cells_less_memory(nmigrate);
 
-  int i,n;
+  int i;
+  bigint n;
 
   Grid::ChildCell *cells = grid->cells;
   int nglocal = grid->nlocal;
@@ -277,6 +290,9 @@ void Comm::migrate_cells(int nmigrate)
     if (cells[icell].proc == me) continue;
     gproc[nsend] = cells[icell].proc;
     n = grid->pack_one(icell,NULL,1,1,1,0);
+    if (n > MAXSMALLINT)
+      error->one(FLERR,"Single grid cell + particle info exceeds 2 GB "
+                       "in migrate cells");
     gsize[nsend++] = n;
     offset += n;
   }
@@ -323,7 +339,7 @@ void Comm::migrate_cells(int nmigrate)
 
   if (!igrid) igrid = new Irregular(sparta);
   bigint recvsize;
-  int nrecv = igrid->create_data_variable(nmigrate,gproc,gsize,
+  int nrecv = igrid->create_data_variable(nsend,gproc,gsize,
                                           recvsize,commsortflag);
 
   // reallocate rbuf as needed
@@ -341,10 +357,21 @@ void Comm::migrate_cells(int nmigrate)
   igrid->exchange_variable(sbuf,gsize,rbuf);
 
   // unpack received grid cells with their particles
+  // for explicit distributed surfs, unpack_one() uses surf hash to skip
+  //   received surfs this proc already owns, so hash my owned surfs first
+  //   compress_explicit() clears the hash, so rehash after it
+
+  int distexplicit = surf->distributed && !surf->implicit;
+  if (distexplicit) surf->rehash();
 
   offset = 0;
   for (i = 0; i < nrecv; i++)
     offset += grid->unpack_one(&rbuf[offset],1,1,1);
+
+  if (distexplicit) {
+    surf->hash->clear();
+    surf->hashfilled = 0;
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -355,7 +382,8 @@ void Comm::migrate_cells(int nmigrate)
 
 void Comm::migrate_cells_less_memory(int nmigrate)
 {
-  int i,n;
+  int i;
+  bigint n;
 
   // grow proc and size lists if needed
 
@@ -375,6 +403,14 @@ void Comm::migrate_cells_less_memory(int nmigrate)
   int not_done = 1;
   int nglocal = grid->nlocal;
 
+  // for explicit distributed surfs, unpack_one() uses surf hash to skip
+  //   received surfs this proc already owns, so hash my owned surfs first
+  // unpack_one() adds each newly received surf to the hash
+  // compress_explicit() at the end clears the hash
+
+  int distexplicit = surf->distributed && !surf->implicit;
+  if (distexplicit) surf->rehash();
+
   while (not_done) {
     Grid::ChildCell *cells = grid->cells;
 
@@ -386,6 +422,9 @@ void Comm::migrate_cells_less_memory(int nmigrate)
       if (cells[icell].proc == me) continue;
       gproc[nsend] = cells[icell].proc;
       n = grid->pack_one(icell,NULL,1,1,1,0);
+      if (n > MAXSMALLINT)
+        error->one(FLERR,"Single grid cell + particle info exceeds 2 GB "
+                         "in migrate cells");
       if (n > 0 && offset > 0 && offset+n > update->global_mem_limit) {
         icell_end -= 1;
         break;
@@ -477,6 +516,11 @@ void Comm::migrate_cells_less_memory(int nmigrate)
     grid->compress();
     if (surf->distributed && !surf->implicit) surf->compress_explicit();
   }
+
+  if (distexplicit) {
+    surf->hash->clear();
+    surf->hashfilled = 0;
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -487,7 +531,8 @@ void Comm::migrate_cells_less_memory(int nmigrate)
 
 int Comm::send_cells_adapt(int nsend, int *procsend, char *inbuf, char **outbuf)
 {
-  int i,n;
+  int i;
+  bigint n;
 
   AdaptGrid::SendAdapt *sadapt = (AdaptGrid::SendAdapt *) inbuf;
 
@@ -507,6 +552,9 @@ int Comm::send_cells_adapt(int nsend, int *procsend, char *inbuf, char **outbuf)
   bigint offset = 0;
   for (i = 0; i < nsend; i++) {
     n = grid->pack_one_adapt((char *) &sadapt[i],NULL,0);
+    if (n > MAXSMALLINT)
+      error->one(FLERR,"Single grid cell + particle info exceeds 2 GB "
+                       "in adapt grid");
     gsize[i] = n;
     offset += n;
   }
@@ -658,14 +706,21 @@ void Comm::ring(int n, int nper, void *inbuf, int messtag,
   MPI_Request request;
   MPI_Status status;
 
-  int nbytes = n*nper;
+  // check for overflow of the ring message size,
+  //   each message travels through MPI as a single buffer
+
+  bigint nbytes_big = (bigint) n*nper;
+  if (nbytes_big > MAXSMALLINT)
+    error->one(FLERR,"Ring comm message exceeds 2 GB");
+
+  int nbytes = nbytes_big;
   int maxbytes;
   MPI_Allreduce(&nbytes,&maxbytes,1,MPI_INT,MPI_MAX,world);
 
   char *buf,*bufcopy;
   memory->create(buf,maxbytes,"comm:buf");
   memory->create(bufcopy,maxbytes,"comm:bufcopy");
-  memcpy(buf,inbuf,nbytes);
+  if (nbytes) memcpy(buf,inbuf,nbytes);
 
   int next = me + 1;
   int prev = me - 1;
@@ -678,12 +733,12 @@ void Comm::ring(int n, int nper, void *inbuf, int messtag,
       MPI_Send(buf,nbytes,MPI_CHAR,next,messtag,world);
       MPI_Wait(&request,&status);
       MPI_Get_count(&status,MPI_CHAR,&nbytes);
-      memcpy(buf,bufcopy,nbytes);
+      if (nbytes) memcpy(buf,bufcopy,nbytes);
     }
     if (self || loop != nprocs-1) callback(nbytes/nper,buf,ptr);
   }
 
-  if (outbuf) memcpy(outbuf,buf,nbytes);
+  if (outbuf && nbytes) memcpy(outbuf,buf,nbytes);
 
   memory->destroy(buf);
   memory->destroy(bufcopy);
@@ -849,7 +904,7 @@ rendezvous_all2all(int n, char *inbuf, int insize, int inorder, int *procs,
 
     offsets[0] = 0;
     for (int i = 1; i < nprocs; i++)
-      offsets[i] = offsets[i-1] + insize*procs_a2a[i-1];
+      offsets[i] = offsets[i-1] + (bigint) insize*procs_a2a[i-1];
 
     bigint offset = 0;
     for (int i = 0; i < n; i++) {
@@ -959,7 +1014,7 @@ rendezvous_all2all(int n, char *inbuf, int insize, int inorder, int *procs,
 
     offsets[0] = 0;
     for (int i = 1; i < nprocs; i++)
-      offsets[i] = offsets[i-1] + outsize*procs_a2a[i-1];
+      offsets[i] = offsets[i-1] + (bigint) outsize*procs_a2a[i-1];
 
     bigint offset = 0;
     for (int i = 0; i < nrvous_out; i++) {
@@ -995,7 +1050,7 @@ rendezvous_all2all(int n, char *inbuf, int insize, int inorder, int *procs,
   // means that individual sdispls or rdispls values overflow
 
   overflow = 0;
-  if ((bigint) nrvous*outsize > MAXSMALLINT) overflow = 1;
+  if ((bigint) nrvous_out*outsize > MAXSMALLINT) overflow = 1;
   if ((bigint) nout*outsize > MAXSMALLINT) overflow = 1;
   MPI_Allreduce(&overflow,&overflowall,1,MPI_INT,MPI_MAX,world);
   if (overflowall) error->all(FLERR,"Overflow output in rendezvous_a2a");
@@ -1078,7 +1133,7 @@ void Comm::rendezvous_stats(int n, int insize, int nout, int outsize,
   MPI_Allreduce(&size,&size_inrvous_max,1,MPI_SPARTA_BIGINT,MPI_MAX,world);
   MPI_Allreduce(&size,&size_inrvous_min,1,MPI_SPARTA_BIGINT,MPI_MIN,world);
 
-  size = (bigint) nrvous_out*insize;
+  size = (bigint) nrvous_out*outsize;
   MPI_Allreduce(&size,&size_outrvous_all,1,MPI_SPARTA_BIGINT,MPI_SUM,world);
   MPI_Allreduce(&size,&size_outrvous_max,1,MPI_SPARTA_BIGINT,MPI_MAX,world);
   MPI_Allreduce(&size,&size_outrvous_min,1,MPI_SPARTA_BIGINT,MPI_MIN,world);

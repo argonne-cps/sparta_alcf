@@ -21,6 +21,8 @@ using namespace SPARTA_NS;
 
 enum{INT,DOUBLE};                               // several files
 
+#define MAXRESTARTSTR 65536     // max length of a name string in restart file
+
 // per grid cell custom attributes
 
 /* ----------------------------------------------------------------------
@@ -134,7 +136,7 @@ void Grid::allocate_custom(int index)
     } else {
       int **iarray = memory->create(eiarray[ewhich[index]],
                                     n,eicol[ewhich[index]],"grid:eiarray");
-      if (iarray) memset(&iarray[0][0],0,n*eicol[ewhich[index]]*sizeof(int));
+      if (iarray) memset(&iarray[0][0],0,(bigint) n*eicol[ewhich[index]]*sizeof(int));
     }
 
   } else {
@@ -144,7 +146,7 @@ void Grid::allocate_custom(int index)
     } else {
       double **darray = memory->create(edarray[ewhich[index]],
                                        n,edcol[ewhich[index]],"grid:eiarray");
-      if (darray) memset(&darray[0][0],0,n*edcol[ewhich[index]]*sizeof(double));
+      if (darray) memset(&darray[0][0],0,(bigint) n*edcol[ewhich[index]]*sizeof(double));
     }
   }
 }
@@ -168,7 +170,7 @@ void Grid::reallocate_custom(int nold, int nnew)
                                     nnew,eicol[ewhich[ic]],"grid:eiarray");
         if (nnew > nold)
           memset(&iarray[nold][0],0,
-                 (nnew-nold)*eicol[ewhich[ic]]*sizeof(int));
+                 (bigint) (nnew-nold)*eicol[ewhich[ic]]*sizeof(int));
       }
 
     } else {
@@ -180,7 +182,7 @@ void Grid::reallocate_custom(int nold, int nnew)
                                        nnew,edcol[ewhich[ic]],"grid:edarray");
         if (nnew > nold)
           memset(&darray[nold][0],0,
-                 (nnew-nold)*edcol[ewhich[ic]]*sizeof(double));
+                 (bigint) (nnew-nold)*edcol[ewhich[ic]]*sizeof(double));
       }
     }
   }
@@ -195,6 +197,7 @@ void Grid::reallocate_custom(int nold, int nnew)
 
 void Grid::remove_custom(int index)
 {
+  if (index < 0 || index >= ncustom) return;
   if (!ename || !ename[index]) return;
 
   delete [] ename[index];
@@ -356,8 +359,13 @@ void Grid::read_restart_custom(FILE *fp)
   // will be incremented as add_custom() for each nactive
 
   int nactive;
-  if (me == 0) tmp = fread(&nactive,sizeof(int),1,fp);
+  if (me == 0) {
+    tmp = fread(&nactive,sizeof(int),1,fp);
+    if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+  }
   MPI_Bcast(&nactive,1,MPI_INT,0,world);
+  if (nactive < 0)
+    error->all(FLERR,"Invalid custom grid attribute count in restart file");
   if (nactive == 0) return;
 
   // order that custom vectors/arrays are in restart file
@@ -367,15 +375,32 @@ void Grid::read_restart_custom(FILE *fp)
   char *name;
 
   for (int i = 0; i < nactive; i++) {
-    if (me == 0) tmp = fread(&n,sizeof(int),1,fp);
+    if (me == 0) {
+      tmp = fread(&n,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&n,1,MPI_INT,0,world);
+    if (n <= 0 || n > MAXRESTARTSTR)
+      error->all(FLERR,"Invalid string length in restart file");
     name = new char[n];
-    if (me == 0) tmp = fread(name,sizeof(char),n,fp);
+    if (me == 0) {
+      tmp = fread(name,sizeof(char),n,fp);
+      if (tmp != n) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(name,n,MPI_CHAR,0,world);
-    if (me == 0) tmp = fread(&type,sizeof(int),1,fp);
+    name[n-1] = '\0';
+    if (me == 0) {
+      tmp = fread(&type,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&type,1,MPI_INT,0,world);
-    if (me == 0) tmp = fread(&size,sizeof(int),1,fp);
+    if (me == 0) {
+      tmp = fread(&size,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&size,1,MPI_INT,0,world);
+    if ((type != INT && type != DOUBLE) || size < 0)
+      error->all(FLERR,"Invalid custom grid attribute in restart file");
 
     // create the custom attribute
 

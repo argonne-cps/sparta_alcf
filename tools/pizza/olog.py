@@ -28,7 +28,7 @@ nvec = o.nvec                        # of vectors of thermo info
 nlen = o.nlen                        length of each vectors
 names = o.names                      list of vector names
 a,b,... = o.get("A","B",...)         return one or more vectors of values
-o.write("file.txt")	 	     write all vectors to a file
+o.write("file.txt")                  write all vectors to a file
 o.write("file.txt","A","B",...)      write listed vectors to a file
 
   get and write allow abbreviated (uniquely) vector names
@@ -272,7 +272,7 @@ class olog:
         eof -= len(txt) - s2
       elif s1 == -1 and s2 == -1:            # found neither
                                              # could be end-of-file section
-        				     # or entire read was one chunk
+                                             # or entire read was one chunk
 
         if txt.find("Loop time of",start) == start:   # end of file, so exit
           eof -= len(txt) - start                     # reset eof to "Loop"
@@ -289,15 +289,22 @@ class olog:
 
       # split chunk into entries
       # parse each entry for numeric fields, append to data
+      # skip blank lines and any non-numeric line (e.g. a WARNING message
+      #   emitted mid-run) so embedded messages do not break the parse
 
       lines = chunk.split("\n")
       for line in lines:
         words = line.split()
-        self.data.append([float(i) for i in words])
+        if not words: continue
+        try:
+          self.data.append([float(i) for i in words])
+        except ValueError:
+          continue
 
       # print last timestep of chunk
 
-      print(int(self.data[len(self.data)-1][0]), end=' ')
-      sys.stdout.flush()
+      if self.data:
+        print(int(self.data[len(self.data)-1][0]), end=' ')
+        sys.stdout.flush()
 
     return eof

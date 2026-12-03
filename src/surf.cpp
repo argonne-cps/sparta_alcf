@@ -32,6 +32,18 @@
 #include "error.h"
 
 using namespace SPARTA_NS;
+
+/* ----------------------------------------------------------------------
+   hash N coords to pick a rendezvous proc
+   add 0.0 so -0.0 and 0.0 (equal via ==) hash identically
+------------------------------------------------------------------------- */
+
+static uint32_t hash_coords(const double *x, int n)
+{
+  double tmp[6];
+  for (int i = 0; i < n; i++) tmp[i] = x[i] + 0.0;
+  return hashlittle(tmp,n*sizeof(double),0);
+}
 using namespace MathConst;
 
 enum{TALLYAUTO,TALLYREDUCE,TALLYRVOUS};         // same as Update
@@ -45,6 +57,7 @@ enum{LT,LE,GT,GE,EQ,NEQ,BETWEEN};
 #define EPSILON_GRID 1.0e-3
 #define BIG 1.0e20
 #define MAXGROUP 32
+#define MAXRESTARTSTR 65536     // max length of a name string in restart file
 
 /* ---------------------------------------------------------------------- */
 
@@ -295,17 +308,35 @@ void Surf::init()
     if (comm->me == 0)
       error->warning(FLERR,"Surfs are distributed with infinite grid cutoff");
 
+  // surfs to check, so that each surf is counted exactly once on any # of procs
+  //   explicit all: every proc stores all nsurf surfs in nlocal lines/tris,
+  //     counted locally, not summed across procs
+  //   explicit distributed: nlocal+nghost lines/tris are copies of surfs in
+  //     my owned/ghost cells (a surf can be stored on several procs),
+  //     so check the nown mylines/mytris I uniquely own and sum across procs
+  //   implicit (distributed): nlocal = surfs in my owned cells (each surf
+  //     belongs to one cell), nghost = copies from ghost cells, so check nlocal
+
+  Line *clines = lines;
+  Tri *ctris = tris;
+  int ncheck = nlocal;
+  if (distributed && !implicit) {
+    clines = mylines;
+    ctris = mytris;
+    ncheck = nown;
+  }
+
   // check that surf element types are all values >= 1
 
   bigint flag,allflag;
 
   flag = 0;
   if (domain->dimension == 2) {
-    for (int i = 0; i < nlocal; i++)
-      if (lines[i].type <= 0) flag++;
+    for (int i = 0; i < ncheck; i++)
+      if (clines[i].type <= 0) flag++;
   } else {
-    for (int i = 0; i < nlocal; i++)
-      if (tris[i].type <= 0) flag++;
+    for (int i = 0; i < ncheck; i++)
+      if (ctris[i].type <= 0) flag++;
   }
 
   if (distributed)
@@ -314,7 +345,7 @@ void Surf::init()
 
   if (allflag) {
     char str[64];
-    sprintf(str,BIGINT_FORMAT
+    snprintf(str,sizeof(str),BIGINT_FORMAT
             " surface elements with invalid type <= 0",allflag);
     error->all(FLERR,str);
   }
@@ -325,11 +356,11 @@ void Surf::init()
   if (surf_collision_check) {
     flag = 0;
     if (domain->dimension == 2) {
-      for (int i = 0; i < nlocal+nghost; i++)
-        if (lines[i].isc < 0) flag++;
+      for (int i = 0; i < ncheck; i++)
+        if (clines[i].isc < 0) flag++;
     } else {
-      for (int i = 0; i < nlocal+nghost; i++)
-        if (tris[i].isc < 0) flag++;
+      for (int i = 0; i < ncheck; i++)
+        if (ctris[i].isc < 0) flag++;
     }
 
     if (distributed)
@@ -338,7 +369,7 @@ void Surf::init()
 
     if (allflag) {
       char str[64];
-      sprintf(str,BIGINT_FORMAT
+      snprintf(str,sizeof(str),BIGINT_FORMAT
               " surface elements not assigned to a collision model",allflag);
       error->all(FLERR,str);
     }
@@ -350,11 +381,11 @@ void Surf::init()
   if (surf_collision_check) {
     flag = 0;
     if (domain->dimension == 2) {
-      for (int i = 0; i < nlocal+nghost; i++)
-        if (lines[i].isr >= 0 && sc[lines[i].isc]->allowreact == 0) flag++;
+      for (int i = 0; i < ncheck; i++)
+        if (clines[i].isr >= 0 && sc[clines[i].isc]->allowreact == 0) flag++;
     } else {
-      for (int i = 0; i < nlocal+nghost; i++)
-        if (tris[i].isr >= 0 && sc[tris[i].isc]->allowreact == 0) flag++;
+      for (int i = 0; i < ncheck; i++)
+        if (ctris[i].isr >= 0 && sc[ctris[i].isc]->allowreact == 0) flag++;
     }
 
     if (distributed)
@@ -363,7 +394,7 @@ void Surf::init()
 
     if (allflag) {
       char str[128];
-      sprintf(str,BIGINT_FORMAT " surface elements with reaction model, "
+      snprintf(str,sizeof(str),BIGINT_FORMAT " surface elements with reaction model, "
               "but invalid collision model",allflag);
       error->all(FLERR,str);
     }
@@ -375,14 +406,14 @@ void Surf::init()
   if (surf_collision_check) {
     flag = 0;
     if (domain->dimension == 2) {
-      for (int i = 0; i < nlocal+nghost; i++) {
-        if (!lines[i].transparent) continue;
-        if (!sc[lines[i].isc]->transparent) flag++;
+      for (int i = 0; i < ncheck; i++) {
+        if (!clines[i].transparent) continue;
+        if (!sc[clines[i].isc]->transparent) flag++;
       }
     } else {
-      for (int i = 0; i < nlocal+nghost; i++) {
-        if (!tris[i].transparent) continue;
-        if (!sc[tris[i].isc]->transparent) flag++;
+      for (int i = 0; i < ncheck; i++) {
+        if (!ctris[i].transparent) continue;
+        if (!sc[ctris[i].isc]->transparent) flag++;
       }
     }
 
@@ -392,7 +423,7 @@ void Surf::init()
 
     if (allflag) {
       char str[128];
-      sprintf(str,BIGINT_FORMAT " transparent surface elements "
+      snprintf(str,sizeof(str),BIGINT_FORMAT " transparent surface elements "
               "with invalid collision model or reaction model",allflag);
       error->all(FLERR,str);
     }
@@ -594,8 +625,8 @@ void Surf::add_tri_copy(int ownflag, Tri *tri)
 ------------------------------------------------------------------------- */
 
 void Surf::add_surfs(int replace, int ncount,
-		     Line *newlines, Tri *newtris,
-		     int nc, int *index_custom, double **cvalues)
+                     Line *newlines, Tri *newtris,
+                     int nc, int *index_custom, double **cvalues)
 {
   // if replace: remove all existing surfs and their memory
   // remove ghost surfs for replace or add
@@ -649,7 +680,7 @@ void Surf::add_surfs(int replace, int ncount,
   // redistribute surfs to correct layout in Surf data structs
 
   redistribute_surfs(ncount,newlines,newtris,nc,index_custom,cvalues,
-		     nsurf_new,nsurf_old);
+                     nsurf_new,nsurf_old);
 
   // check if new surf IDs are contiguous from 1 to Nsurf_new
   // if any ID = 0 in rendezvous output, new surf IDs were NOT contiguous
@@ -658,18 +689,18 @@ void Surf::add_surfs(int replace, int ncount,
   if (domain->dimension == 2) {
     if (!distributed) {
       for (int i = nlocal_old; i < nlocal; i++)
-	if (lines[i].id == 0) flag++;
+        if (lines[i].id == 0) flag++;
     } else {
       for (int i = nown_old; i < nown; i++)
-	if (surf->mylines[i].id == 0) flag++;
+        if (surf->mylines[i].id == 0) flag++;
     }
   } else {
     if (!distributed) {
       for (int i = nlocal_old; i < nlocal; i++)
-	if (tris[i].id == 0) flag++;
+        if (tris[i].id == 0) flag++;
     } else {
       for (int i = nown_old; i < nown; i++)
-	if (surf->mytris[i].id == 0) flag++;
+        if (surf->mytris[i].id == 0) flag++;
     }
   }
 
@@ -677,7 +708,7 @@ void Surf::add_surfs(int replace, int ncount,
   MPI_Allreduce(&flag,&flagall,1,MPI_INT,MPI_SUM,world);
   if (flagall) {
     char str[128];
-    sprintf(str,"Missing read_surf IDs = %d",flagall);
+    snprintf(str,sizeof(str),"Missing read_surf IDs = %d",flagall);
     error->all(FLERR,str);
   }
 }
@@ -956,19 +987,27 @@ void Surf::hex_corner_point(int icorner, double *lo, double *hi, double *pt)
 
 /* ----------------------------------------------------------------------
    return vector of masks for my owned surfs
-   for distributed or non-distributed explicit surfs
+   for distributed or non-distributed explicit surfs or implicit surfs
    called by other classes which need to select owned surfs in surf group
 ------------------------------------------------------------------------- */
 
 void Surf::extract_masks(int *masks)
 {
-  if (distributed) {
+  if (implicit) {
+    if (domain->dimension == 2) {
+      for (int i = 0; i < nown; i++)
+        masks[i] = lines[i].mask;
+    } else {
+      for (int i = 0; i < nown; i++)
+        masks[i] = tris[i].mask;
+    }
+  } else if (distributed) {
     if (domain->dimension == 2) {
       for (int i = 0; i < nown; i++)
         masks[i] = mylines[i].mask;
     } else {
       for (int i = 0; i < nown; i++)
-	masks[i] = mytris[i].mask;
+        masks[i] = mytris[i].mask;
     }
   } else {
     int m = 0;
@@ -1141,7 +1180,7 @@ void Surf::check_watertight_2d_all()
 
   if (ndup) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d duplicate points",ndup);
+    snprintf(str,sizeof(str),"Watertight check failed with %d duplicate points",ndup);
     error->all(FLERR,str);
   }
 
@@ -1164,7 +1203,7 @@ void Surf::check_watertight_2d_all()
 
   if (nbad) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d unmatched points",nbad);
+    snprintf(str,sizeof(str),"Watertight check failed with %d unmatched points",nbad);
     error->all(FLERR,str);
   }
 }
@@ -1203,12 +1242,13 @@ void Surf::check_watertight_2d_distributed()
 
   int nrvous = 0;
   for (int i = 0; i < n; i++) {
-    proclist[nrvous] = hashlittle(lines_rvous[i].p1,2*sizeof(double),0) % nprocs;
+    if (lines_rvous[i].transparent) continue;
+    proclist[nrvous] = hash_coords(lines_rvous[i].p1,2) % nprocs;
     inpoint[nrvous].x[0] = lines_rvous[i].p1[0];
     inpoint[nrvous].x[1] = lines_rvous[i].p1[1];
     inpoint[nrvous].which = 1;
     nrvous++;
-    proclist[nrvous] = hashlittle(lines_rvous[i].p2,2*sizeof(double),0) % nprocs;
+    proclist[nrvous] = hash_coords(lines_rvous[i].p2,2) % nprocs;
     inpoint[nrvous].x[0] = lines_rvous[i].p2[0];
     inpoint[nrvous].x[1] = lines_rvous[i].p2[1];
     inpoint[nrvous].which = 2;
@@ -1276,7 +1316,7 @@ int Surf::rendezvous_watertight_2d(int n, char *inbuf, int &flag, int *&proclist
   MPI_Allreduce(&ndup,&alldup,1,MPI_INT,MPI_SUM,world);
   if (alldup) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d duplicate points",alldup);
+    snprintf(str,sizeof(str),"Watertight check failed with %d duplicate points",alldup);
     error->all(FLERR,str);
   }
 
@@ -1301,7 +1341,7 @@ int Surf::rendezvous_watertight_2d(int n, char *inbuf, int &flag, int *&proclist
   MPI_Allreduce(&nbad,&allbad,1,MPI_INT,MPI_SUM,world);
   if (allbad) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d unmatched points",allbad);
+    snprintf(str,sizeof(str),"Watertight check failed with %d unmatched points",allbad);
     error->all(FLERR,str);
   }
 
@@ -1395,7 +1435,7 @@ void Surf::check_watertight_3d_all()
 
   if (ndup) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d duplicate edges",ndup);
+    snprintf(str,sizeof(str),"Watertight check failed with %d duplicate edges",ndup);
     error->all(FLERR,str);
   }
 
@@ -1416,7 +1456,7 @@ void Surf::check_watertight_3d_all()
 
   if (nbad) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d unmatched edges",nbad);
+    snprintf(str,sizeof(str),"Watertight check failed with %d unmatched edges",nbad);
     error->all(FLERR,str);
   }
 }
@@ -1461,13 +1501,14 @@ void Surf::check_watertight_3d_distributed()
 
   int nrvous = 0;
   for (int i = 0; i < n; i++) {
+    if (tris_rvous[i].transparent) continue;
     p1 = tris_rvous[i].p1;
     p2 = tris_rvous[i].p2;
     p3 = tris_rvous[i].p3;
 
     memcpy(&edge[0],p1,nbytes);
     memcpy(&edge[3],p2,nbytes);
-    proclist[nrvous] = hashlittle(edge,2*nbytes,0) % nprocs;
+    proclist[nrvous] = hash_coords(edge,6) % nprocs;
     memcpy(inedge[nrvous].x1,p1,nbytes);
     memcpy(inedge[nrvous].x2,p2,nbytes);
     inedge[nrvous].which = 1;
@@ -1475,7 +1516,7 @@ void Surf::check_watertight_3d_distributed()
 
     memcpy(&edge[0],p2,nbytes);
     memcpy(&edge[3],p1,nbytes);
-    proclist[nrvous] = hashlittle(edge,2*nbytes,0) % nprocs;
+    proclist[nrvous] = hash_coords(edge,6) % nprocs;
     memcpy(inedge[nrvous].x1,p2,nbytes);
     memcpy(inedge[nrvous].x2,p1,nbytes);
     inedge[nrvous].which = 2;
@@ -1483,7 +1524,7 @@ void Surf::check_watertight_3d_distributed()
 
     memcpy(&edge[0],p2,nbytes);
     memcpy(&edge[3],p3,nbytes);
-    proclist[nrvous] = hashlittle(edge,2*nbytes,0) % nprocs;
+    proclist[nrvous] = hash_coords(edge,6) % nprocs;
     memcpy(inedge[nrvous].x1,p2,nbytes);
     memcpy(inedge[nrvous].x2,p3,nbytes);
     inedge[nrvous].which = 1;
@@ -1491,7 +1532,7 @@ void Surf::check_watertight_3d_distributed()
 
     memcpy(&edge[0],p3,nbytes);
     memcpy(&edge[3],p2,nbytes);
-    proclist[nrvous] = hashlittle(edge,2*nbytes,0) % nprocs;
+    proclist[nrvous] = hash_coords(edge,6) % nprocs;
     memcpy(inedge[nrvous].x1,p3,nbytes);
     memcpy(inedge[nrvous].x2,p2,nbytes);
     inedge[nrvous].which = 2;
@@ -1499,7 +1540,7 @@ void Surf::check_watertight_3d_distributed()
 
     memcpy(&edge[0],p3,nbytes);
     memcpy(&edge[3],p1,nbytes);
-    proclist[nrvous] = hashlittle(edge,2*nbytes,0) % nprocs;
+    proclist[nrvous] = hash_coords(edge,6) % nprocs;
     memcpy(inedge[nrvous].x1,p3,nbytes);
     memcpy(inedge[nrvous].x2,p1,nbytes);
     inedge[nrvous].which = 1;
@@ -1507,7 +1548,7 @@ void Surf::check_watertight_3d_distributed()
 
     memcpy(&edge[0],p1,nbytes);
     memcpy(&edge[3],p3,nbytes);
-    proclist[nrvous] = hashlittle(edge,2*nbytes,0) % nprocs;
+    proclist[nrvous] = hash_coords(edge,6) % nprocs;
     memcpy(inedge[nrvous].x1,p1,nbytes);
     memcpy(inedge[nrvous].x2,p3,nbytes);
     inedge[nrvous].which = 2;
@@ -1579,7 +1620,7 @@ int Surf::rendezvous_watertight_3d(int n, char *inbuf, int &flag, int *&proclist
   alldup /= 2;              // avoid double counting
   if (alldup) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d duplicate edges",alldup);
+    snprintf(str,sizeof(str),"Watertight check failed with %d duplicate edges",alldup);
     error->all(FLERR,str);
   }
 
@@ -1603,7 +1644,7 @@ int Surf::rendezvous_watertight_3d(int n, char *inbuf, int &flag, int *&proclist
   allbad /= 2;              // avoid double counting
   if (allbad) {
     char str[128];
-    sprintf(str,"Watertight check failed with %d unmatched edges",allbad);
+    snprintf(str,sizeof(str),"Watertight check failed with %d unmatched edges",allbad);
     error->all(FLERR,str);
   }
 
@@ -1684,7 +1725,7 @@ void Surf::check_point_inside(int old)
 
   if (nbadall) {
     char str[128];
-    sprintf(str,"%d surface points are not inside simulation box",
+    snprintf(str,sizeof(str),"%d surface points are not inside simulation box",
             nbadall);
     error->all(FLERR,str);
   }
@@ -1741,14 +1782,14 @@ void Surf::check_point_near_surf_2d()
   MPI_Allreduce(&nerror,&all,1,MPI_INT,MPI_SUM,world);
   if (all) {
     char str[128];
-    sprintf(str,"Surface check failed with %d points on lines",all);
+    snprintf(str,sizeof(str),"Surface check failed with %d points on lines",all);
     error->all(FLERR,str);
   }
 
   MPI_Allreduce(&nwarn,&all,1,MPI_INT,MPI_SUM,world);
   if (all) {
     char str[128];
-    sprintf(str,"Surface check found %d points nearly on lines",all);
+    snprintf(str,sizeof(str),"Surface check found %d points nearly on lines",all);
     if (comm->me == 0) error->warning(FLERR,str);
   }
 }
@@ -1810,14 +1851,14 @@ void Surf::check_point_near_surf_3d()
   MPI_Allreduce(&nerror,&all,1,MPI_INT,MPI_SUM,world);
   if (all) {
     char str[128];
-    sprintf(str,"Surface check failed with %d points on triangles",all);
+    snprintf(str,sizeof(str),"Surface check failed with %d points on triangles",all);
     error->all(FLERR,str);
   }
 
   MPI_Allreduce(&nwarn,&all,1,MPI_INT,MPI_SUM,world);
   if (all) {
     char str[128];
-    sprintf(str,"Surface check found %d points nearly on triangles",all);
+    snprintf(str,sizeof(str),"Surface check found %d points nearly on triangles",all);
     if (comm->me == 0) error->warning(FLERR,str);
   }
 }
@@ -2030,7 +2071,7 @@ void Surf::add_collide(int narg, char **arg)
   if (sparta->suffix_enable) {
     if (sparta->suffix) {
       char estyle[256];
-      sprintf(estyle,"%s/%s",arg[1],sparta->suffix);
+      snprintf(estyle,256,"%s/%s",arg[1],sparta->suffix);
 
       if (0) return;
 
@@ -2103,7 +2144,7 @@ void Surf::add_react(int narg, char **arg)
   if (sparta->suffix_enable) {
     if (sparta->suffix) {
       char estyle[256];
-      sprintf(estyle,"%s/%s",arg[1],sparta->suffix);
+      snprintf(estyle,256,"%s/%s",arg[1],sparta->suffix);
 
       if (0) return;
 
@@ -2362,7 +2403,7 @@ void Surf::group(int narg, char **arg)
                 if (mylines[i].type < bound1) mylines[i].mask |= bit;
           } else {
             for (i = 0; i < nlocal+nghost; i++)
-              if (tris[i].type < bound1) lines[i].mask |= bit;
+              if (tris[i].type < bound1) tris[i].mask |= bit;
             if (!implicit && distributed)
               for (int i = 0; i < nown; i++)
                 if (mytris[i].type < bound1) mytris[i].mask |= bit;
@@ -2377,7 +2418,7 @@ void Surf::group(int narg, char **arg)
                 if (mylines[i].type <= bound1) mylines[i].mask |= bit;
           } else {
             for (i = 0; i < nlocal+nghost; i++)
-              if (tris[i].type <= bound1) lines[i].mask |= bit;
+              if (tris[i].type <= bound1) tris[i].mask |= bit;
             if (!implicit && distributed)
               for (int i = 0; i < nown; i++)
                 if (mytris[i].type <= bound1) mytris[i].mask |= bit;
@@ -2392,7 +2433,7 @@ void Surf::group(int narg, char **arg)
                 if (mylines[i].type > bound1) mylines[i].mask |= bit;
           } else {
             for (i = 0; i < nlocal+nghost; i++)
-              if (tris[i].type > bound1) lines[i].mask |= bit;
+              if (tris[i].type > bound1) tris[i].mask |= bit;
             if (!implicit && distributed)
               for (int i = 0; i < nown; i++)
                 if (mytris[i].type > bound1) mytris[i].mask |= bit;
@@ -2407,7 +2448,7 @@ void Surf::group(int narg, char **arg)
                 if (mylines[i].type >= bound1) mylines[i].mask |= bit;
           } else {
             for (i = 0; i < nlocal+nghost; i++)
-              if (tris[i].type >= bound1) lines[i].mask |= bit;
+              if (tris[i].type >= bound1) tris[i].mask |= bit;
             if (!implicit && distributed)
               for (int i = 0; i < nown; i++)
                 if (mytris[i].type >= bound1) mytris[i].mask |= bit;
@@ -2422,7 +2463,7 @@ void Surf::group(int narg, char **arg)
                 if (mylines[i].type == bound1) mylines[i].mask |= bit;
           } else {
             for (i = 0; i < nlocal+nghost; i++)
-              if (tris[i].type == bound1) lines[i].mask |= bit;
+              if (tris[i].type == bound1) tris[i].mask |= bit;
             if (!implicit && distributed)
               for (int i = 0; i < nown; i++)
                 if (mytris[i].type == bound1) mytris[i].mask |= bit;
@@ -2437,7 +2478,7 @@ void Surf::group(int narg, char **arg)
                 if (mylines[i].type != bound1) mylines[i].mask |= bit;
           } else {
             for (i = 0; i < nlocal+nghost; i++)
-              if (tris[i].type != bound1) lines[i].mask |= bit;
+              if (tris[i].type != bound1) tris[i].mask |= bit;
             if (!implicit && distributed)
               for (int i = 0; i < nown; i++)
                 if (mytris[i].type != bound1) mytris[i].mask |= bit;
@@ -2868,13 +2909,13 @@ int Surf::add_group(const char *id)
     error->all(FLERR,"Cannot have more than 32 surface groups");
 
   int n = strlen(id) + 1;
-  gnames[ngroup] = new char[n];
-  strcpy(gnames[ngroup],id);
-
   for (int i = 0; i < n-1; i++)
     if (!isalnum(id[i]) && id[i] != '_')
       error->all(FLERR,"Group ID must be alphanumeric or "
                  "underscore characters");
+
+  gnames[ngroup] = new char[n];
+  strcpy(gnames[ngroup],id);
 
   ngroup++;
   return ngroup-1;
@@ -2929,23 +2970,36 @@ void Surf::read_restart(FILE *fp)
 
   for (int i = 0; i < ngroup; i++) delete [] gnames[i];
 
-  if (me == 0) tmp = fread(&ngroup,sizeof(int),1,fp);
+  if (me == 0) {
+    tmp = fread(&ngroup,sizeof(int),1,fp);
+    if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+  }
   MPI_Bcast(&ngroup,1,MPI_INT,0,world);
+  if (ngroup < 0 || ngroup > MAXGROUP)
+    error->all(FLERR,"Invalid surf group count in restart file");
 
   int n;
   for (int i = 0; i < ngroup; i++) {
-    if (me == 0) tmp = fread(&n,sizeof(int),1,fp);
+    if (me == 0) {
+      tmp = fread(&n,sizeof(int),1,fp);
+      if (tmp != 1) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(&n,1,MPI_INT,0,world);
+    if (n <= 0 || n > MAXRESTARTSTR)
+      error->all(FLERR,"Invalid string length in restart file");
     gnames[i] = new char[n];
-    if (me == 0) tmp = fread(gnames[i],sizeof(char),n,fp);
+    if (me == 0) {
+      tmp = fread(gnames[i],sizeof(char),n,fp);
+      if (tmp != n) error->one(FLERR,"Unexpected end of restart file");
+    }
     MPI_Bcast(gnames[i],n,MPI_CHAR,0,world);
+    gnames[i][n-1] = '\0';
   }
 }
 
 /* ----------------------------------------------------------------------
-   return size of owned surf info for this proc
-   using count of all owned surfs
-   NOTE: worry about N overflowing int, and in IROUNDUP ???
+   return restart size of a single owned surf, in bytes
+   a per-surf record, so this always fits in an int
 ------------------------------------------------------------------------- */
 
 int Surf::size_restart_one()
@@ -2960,11 +3014,18 @@ int Surf::size_restart_one()
   return n;
 }
 
-int Surf::size_restart()
+/* ----------------------------------------------------------------------
+   return size of owned surf info for this proc
+   using count of all owned surfs
+   returns bigint: nown * size_restart_one() exceeds 2 GB at large per-proc
+     surf counts, and returning int made the caller's 2 GB guards vacuous
+------------------------------------------------------------------------- */
+
+bigint Surf::size_restart()
 {
-  int n = sizeof(int);
-  n = IROUNDUP(n);
-  n += nown * size_restart_one();
+  bigint n = sizeof(int);
+  n = BIROUNDUP(n);
+  n += (bigint) nown * size_restart_one();
   return n;
 }
 
@@ -2976,10 +3037,11 @@ int Surf::size_restart()
    return n = # of packed bytes
    called by WriteRestart
      implicit surfs are not written to restart files
-   NOTE: worry about N overflowing int, and in IROUNDUP ???
+   returns ptr-buf as a bigint, so a >2 GB section is reported exactly;
+     WriteRestart guards the per-proc 2 GB write limit
 ------------------------------------------------------------------------- */
 
-int Surf::pack_restart(char *buf)
+bigint Surf::pack_restart(char *buf)
 {
   int start,stop,stride;
   Line *plines;

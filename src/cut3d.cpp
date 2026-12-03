@@ -78,6 +78,8 @@ int Cut3d::surf2grid(cellint id_caller, double *lo_caller, double *hi_caller,
   surfs = surfs_caller;
 
   Surf::Tri *tris = surf->tris;
+  if (surf->nsurf > MAXSMALLINT)
+    error->one(FLERR,"Too many surfs for non-distributed surf operation");
   int ntotal = surf->nsurf;
 
   double value;
@@ -892,7 +894,7 @@ void Cut3d::clip_tris()
       /*
       if (id == VERBOSE_ID) {
         char str[24];
-        sprintf(str,"Partial FACE %d %d\n",iface,ivert);
+        snprintf(str,sizeof(str),"Partial FACE %d %d\n",iface,ivert);
         print_bpg(str);
       }
       */
@@ -944,7 +946,7 @@ void Cut3d::clip_tris()
     /*
     if (id == VERBOSE_ID) {
       char str[24];
-      sprintf(str,"After FACE %d\n",iface);
+      snprintf(str,sizeof(str),"After FACE %d\n",iface);
       print_bpg(str);
     }
     */
@@ -1706,7 +1708,7 @@ void Cut3d::walk()
       iedge = vert->first;
       dir = vert->dirfirst;
 
-      for (i = 0; i < nedge; i++) {
+      for (int k = 0; k < nedge; k++) {
         edge = &edges[iedge];
         if (!used[edge->verts[0]]) {
           stack[nstack++] = edge->verts[0];
@@ -1899,7 +1901,7 @@ int Cut3d::split_point_implicit(int *surfmap, double *xsplit, int &xsub)
   // i = 1st surf with non-negative surfmap
 
   int i = 0;
-  while (surfmap[i] < 0 && i < nsurf) i++;
+  while (i < nsurf && surfmap[i] < 0) i++;
   if (i == nsurf) return 7;
 
   // xsplit = center point of triangle wholly contained in cell

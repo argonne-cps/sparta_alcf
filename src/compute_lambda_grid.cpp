@@ -184,8 +184,8 @@ ComputeLambdaGrid::ComputeLambdaGrid(SPARTA *sparta, int narg, char **arg) :
   ids_nrho = new char*[nrho_values];
 
   for (int i = 0; i < nrho_values; i++) {
-    if (arg[i][0] == 'c') nrhowhich[i] = COMPUTE;
-    else if (arg[i][0] == 'f') nrhowhich[i] = FIX;
+    if (strncmp(arg[i],"c_",2) == 0) nrhowhich[i] = COMPUTE;
+    else if (strncmp(arg[i],"f_",2) == 0) nrhowhich[i] = FIX;
     else error->all(FLERR,"Invalid nrho in compute lambda/grid command");
 
     int n = strlen(arg[i]);
@@ -194,8 +194,10 @@ ComputeLambdaGrid::ComputeLambdaGrid(SPARTA *sparta, int narg, char **arg) :
 
     char *ptr = strchr(suffix,'[');
     if (ptr) {
-      if (suffix[strlen(suffix)-1] != ']')
+      if (suffix[strlen(suffix)-1] != ']') {
+        delete [] suffix;
         error->all(FLERR,"Invalid nrho in compute lambda/grid command");
+      }
       nrhoindex[i] = atoi(ptr+1);
       *ptr = '\0';
     } else nrhoindex[i] = 0;
@@ -361,6 +363,11 @@ ComputeLambdaGrid::ComputeLambdaGrid(SPARTA *sparta, int narg, char **arg) :
           ntotal++;
         }
       }
+
+      // each nrho value must contribute at least one unique tally
+
+      if (numap[m] == 0)
+        error->all(FLERR,"Compute lambda/grid nrho values are not unique");
     }
   }
 
@@ -511,13 +518,12 @@ void ComputeLambdaGrid::compute_per_grid()
         }
 
         k = umap[m][0];
-        int jm1 = j - 1;
         if (nrho_values == 1) {
           compute->post_process_grid(j,1,nrho,map[0],vector_grid,1);
           for (i = 0; i < nglocal; i++) nrho[i][k] = vector_grid[i];
         } else {
           compute->post_process_grid(j,1,nrho,map[m],&array_grid1[0][m],nrho_values);
-          for (i = 0; i < nglocal; i++) nrho[i][k] = array_grid1[i][jm1];
+          for (i = 0; i < nglocal; i++) nrho[i][k] = array_grid1[i][m];
         }
       } else {
         k = umap[m][0];
@@ -675,12 +681,12 @@ void ComputeLambdaGrid::compute_per_grid()
 
     if (knyflag) {
       if (noutputs == 1) vector_grid[i] = lambda / sizey;
-      array_grid[i][output_order[KNY]] = lambda / sizey;
+      else array_grid[i][output_order[KNY]] = lambda / sizey;
     }
 
     if (knzflag) {
       if (noutputs == 1) vector_grid[i] = lambda / sizez;
-      array_grid[i][output_order[KNZ]] = lambda / sizez;
+      else array_grid[i][output_order[KNZ]] = lambda / sizez;
     }
   }
 }
@@ -737,13 +743,13 @@ void ComputeLambdaGrid::reallocate()
 bigint ComputeLambdaGrid::memory_usage()
 {
   bigint bytes;
-  bytes = nglocal * sizeof(double);                            // vector_grid
+  bytes = (bigint) nglocal * sizeof(double);                   // vector_grid
   if (nrho_values > 1)
-    bytes = nglocal * nrho_values * sizeof(double);            // array_grid1
-  bytes += nglocal * noutputs * sizeof(double);                // array_grid
+    bytes += (bigint) nglocal * nrho_values * sizeof(double);           // array_grid1
+  bytes += ((bigint) nglocal) * noutputs * sizeof(double);                // array_grid
   bytes += nglocal * sizeof(double);                           // lambda_grid
-  bytes += 2 * nglocal * ntotal * sizeof(double);              // lambdainv + tauinv
-  bytes += nglocal * ntotal * sizeof(double);                  // nrho
+  bytes += 2 * ((bigint) nglocal) * ntotal * sizeof(double);   // lambdainv + tauinv
+  bytes += ((bigint) nglocal) * ntotal * sizeof(double);       // nrho
   if (tempwhich != NONE) bytes += nglocal * sizeof(double);    // temp
   return bytes;
 }

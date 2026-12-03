@@ -1,6 +1,6 @@
 /* ----------------------------------------------------------------------
    SPARTA - Stochastic PArallel Rarefied-gas Time-accurate Analyzer
-   http://sparta.sandia.gov
+   https://sparta.github.io
    Steve Plimpton, sjplimp@gmail.com, Michael Gallis, magalli@sandia.gov
    Sandia National Laboratories
 
@@ -29,6 +29,7 @@ namespace SPARTA_NS {
 class ComputeGasReactionTally : public Compute {
  public:
   ComputeGasReactionTally(class SPARTA *, int, char **);
+  ComputeGasReactionTally(class SPARTA* sparta) : Compute(sparta) {} // needed for Kokkos
   ~ComputeGasReactionTally();
   void compute_per_tally();
   void clear();

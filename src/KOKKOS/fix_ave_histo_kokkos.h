@@ -29,6 +29,7 @@ namespace SPARTA_NS
 {
 
 struct TagFixAveHisto_BinVector {};
+struct TagFixAveHisto_BinScalar {};
 struct TagFixAveHisto_BinParticles1 {};
 struct TagFixAveHisto_BinParticles2 {};
 struct TagFixAveHisto_BinParticles3 {};
@@ -55,7 +56,7 @@ namespace FixKokkosDetails {
     typedef Kokkos::View<ValueType*, typename out_view_type::array_layout,
                          Kokkos::HostSpace> host_view_type;
     host_view_type h_x("h_x", size);
-    for (int i=0, j=0; i<size; i++, j+=stride) h_x(i) = x[j];
+    for (bigint i=0, j=0; i<size; i++, j+=stride) h_x(i) = x[j];
     out_view_type d_x = Kokkos::create_mirror_view(out_mem_space(), h_x);
     Kokkos::deep_copy(d_x, h_x);
     return d_x;
@@ -69,6 +70,29 @@ public:
   typedef Kokkos::MinMax<double,SPAHostType> minmax_type;
   typedef minmax_type::value_type mm_value_type;
 
+  // min/max accumulate across the whole Nrepeat window, so this cannot be
+  //   a local in end_of_step(): it is reset only at irepeat == 0, exactly
+  //   as the host resets stats[2]/stats[3] (fix_ave_histo.cpp:549-553)
+
+  mm_value_type minmax;
+
+  // ... and the reducer must NOT be bound to it.  Kokkos::parallel_reduce()
+  //   writes its result through the reducer's bound reference and calls
+  //   init() on that reference first (Kokkos_Serial_Parallel_Range.hpp: the
+  //   result pointer is passed straight to reducer.init()), so binding to
+  //   minmax would reset the running window on every launch and leave only
+  //   the last kernel's extrema.  Reduce into this scratch value instead and
+  //   fold it in: minmax_reset() before a launch, minmax_fold() after
+
+  mm_value_type mm_scratch;
+
+  void minmax_reset() { minmax_type(mm_scratch).init(mm_scratch); }
+
+  void minmax_fold() {
+    if (mm_scratch.min_val < minmax.min_val) minmax.min_val = mm_scratch.min_val;
+    if (mm_scratch.max_val > minmax.max_val) minmax.max_val = mm_scratch.max_val;
+  }
+
   FixAveHistoKokkos(class SPARTA *, int, char **);
   virtual ~FixAveHistoKokkos();
   void init();
@@ -79,6 +103,9 @@ public:
 
   KOKKOS_INLINE_FUNCTION void
   operator()(TagFixAveHisto_BinVector, const int, minmax_type::value_type&) const;
+
+  KOKKOS_INLINE_FUNCTION void
+  operator()(TagFixAveHisto_BinScalar, const int, minmax_type::value_type&) const;
 
   KOKKOS_INLINE_FUNCTION void
   operator()(TagFixAveHisto_BinParticles1, const int, minmax_type::value_type&) const;
@@ -141,7 +168,10 @@ protected:
   int index;
   int stride;
   DAT::t_float_1d_strided d_values;
-  GridKokkos* grid_kk;
+  t_cinfo_1d d_cinfo;
+
+  // single global value binned on the device by bin_scalar()
+  double scalar_value;
 
   // data used by ave/histo/weight/kk
   DAT::t_float_1d_strided d_weights;
@@ -152,6 +182,7 @@ protected:
   using FixAveHisto::bin_particles;
   using FixAveHisto::bin_grid_cells;
 
+  void bin_scalar(minmax_type&, double);
   virtual void bin_vector(minmax_type&, int, double *, int);
   virtual void bin_particles(minmax_type&, int, int);
   virtual void bin_particles(minmax_type&, double *, int);
@@ -199,7 +230,14 @@ protected:
   void
   bin_one(mm_value_type& mm_v, double value) const
   {
-    bin_one(mm_v, value, 1.);
+    // fix ave/histo/weight carries a single scalar weight for scalar-mode
+    //   inputs, computed in calculate_weights().  The host injects it by
+    //   overriding the single-value bin_one
+    //   (fix_ave_histo_weight.cpp:310-312), but the call sites here are in
+    //   the base class and this overload is not virtual, so read the member
+    //   directly.  weightflag is 0 for plain ave/histo, leaving weight 1
+
+    bin_one(mm_v, value, weightflag ? weight : 1.0);
   }
 
 };

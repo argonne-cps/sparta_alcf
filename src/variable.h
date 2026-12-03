@@ -26,7 +26,7 @@ class Variable : protected Pointers {
   static constexpr int VALUELENGTH = 64;
 
   Variable(class SPARTA *);
-  ~Variable();
+  virtual ~Variable();
   void set(int, char **);
   void set(char *, int, char **);
   int next(int, char **);
@@ -122,6 +122,11 @@ class Variable : protected Pointers {
   int special_function(char *, char *, Tree **, Tree **,
                        int &, double *, int &);
 
+  // hook for the KOKKOS package to sync custom attributes to the host
+  // cwhich = PARTICLE_CUSTOM, GRID_CUSTOM, SURF_CUSTOM, see enum in variable.cpp
+
+  virtual void custom_sync(int) {}
+
   int is_particle_vector(char *);
   virtual void particle_vector(char *, Tree **, Tree **, int &);
   int is_grid_vector(char *);
@@ -212,7 +217,7 @@ This is to insure they stay in sync.
 E: Variable has circular dependency
 
 A circular dependency is when variable "a" in used by variable "b" and
-variable "b" is also used by varaible "a".  Circular dependencies with
+variable "b" is also used by variable "a".  Circular dependencies with
 longer chains of dependence are also not allowed.
 
 E: Invalid syntax in variable formula
@@ -322,9 +327,10 @@ E: Modulo 0 in variable formula
 
 Self-explanatory.
 
-E: Power by 0 in variable formula
+E: Invalid power expression in variable formula
 
-Self-explanatory.
+A zero base cannot be raised to a negative power in a variable
+formula, since the result is infinite.
 
 E: Sqrt of negative value in variable formula
 

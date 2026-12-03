@@ -35,12 +35,16 @@ class SurfCollideTransparentKokkos : public SurfCollideTransparent {
 
   void pre_collide();
   void post_collide();
+  void backup();
+  void restore();
 
  private:
 
-  DAT::tdual_int_scalar k_nsingle;
-  DAT::t_int_scalar d_nsingle;
-  HAT::t_int_scalar h_nsingle;
+  // bigint: mirrors SurfCollide::nsingle, which can exceed 2^31 in one step
+
+  DAT::tdual_bigint_scalar k_nsingle;
+  DAT::t_bigint_scalar d_nsingle;
+  HAT::t_bigint_scalar h_nsingle;
 
  public:
 
@@ -55,9 +59,11 @@ class SurfCollideTransparentKokkos : public SurfCollideTransparent {
   template<int REACT, int ATOMIC_REDUCTION>
   KOKKOS_INLINE_FUNCTION
   Particle::OnePart* collide_kokkos(Particle::OnePart *, double &,
-                                    int, const double *, int, int &,
+                                    int, const double *, int, int &reaction,
                                     const DAT::t_int_scalar &, const DAT::t_int_scalar &) const
   {
+    reaction = 0;
+
     if (ATOMIC_REDUCTION == 0)
       d_nsingle()++;
     else

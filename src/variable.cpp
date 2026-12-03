@@ -31,6 +31,7 @@
 #include "surf_collide.h"
 #include "surf_react.h"
 #include "input.h"
+#include "library.h"
 #include "output.h"
 #include "spapython.h"
 #include "stats.h"
@@ -42,10 +43,36 @@
 #include "error.h"
 
 using namespace SPARTA_NS;
+
+/* ----------------------------------------------------------------------
+   return 1 if str is a printf format with at most one double conversion
+   (flags incl ', width, precision, optional l; %% is literal %), else 0
+   a format with no conversion just prints the literal text
+------------------------------------------------------------------------- */
+
+static int valid_double_format(const char *str)
+{
+  int nconv = 0;
+  for (const char *p = str; *p; p++) {
+    if (*p != '%') continue;
+    p++;
+    if (*p == '%') continue;
+    while (*p && strchr("-+ #0'",*p)) p++;
+    while (*p && isdigit(*p)) p++;
+    if (*p == '.') {
+      p++;
+      while (*p && isdigit(*p)) p++;
+    }
+    if (*p == 'l') p++;    // l is a no-op for double conversions
+    if (!*p || !strchr("eEfFgGaA",*p)) return 0;
+    nconv++;
+  }
+  return (nconv <= 1);
+}
 using namespace MathConst;
 
 #define VARDELTA 4
-#define MAXLEVEL 4
+#define MAXLEVEL 32
 #define MAXLINE 256
 #define CHUNK 1024
 #define MAXFUNCARG 6
@@ -204,7 +231,7 @@ void Variable::set(int narg, char **arg)
       if (nlast <= 0) error->all(FLERR,"Illegal variable command");
       if (narg == 4 && strcmp(arg[3],"pad") == 0) {
         char digits[12];
-        sprintf(digits,"%d",nlast);
+        snprintf(digits,sizeof(digits),"%d",nlast);
         pad[nvar] = strlen(digits);
       } else pad[nvar] = 0;
     } else if (narg == 4 || (narg == 5 && strcmp(arg[4],"pad") == 0)) {
@@ -214,7 +241,7 @@ void Variable::set(int narg, char **arg)
         error->all(FLERR,"Illegal variable command");
       if (narg == 5 && strcmp(arg[4],"pad") == 0) {
         char digits[12];
-        sprintf(digits,"%d",nlast);
+        snprintf(digits,sizeof(digits),"%d",nlast);
         pad[nvar] = strlen(digits);
       } else pad[nvar] = 0;
     } else error->all(FLERR,"Illegal variable command");
@@ -268,7 +295,7 @@ void Variable::set(int narg, char **arg)
       data[nvar][0] = NULL;
       if (narg == 4) {
         char digits[12];
-        sprintf(digits,"%d",num[nvar]);
+        snprintf(digits,sizeof(digits),"%d",num[nvar]);
         pad[nvar] = strlen(digits);
       } else pad[nvar] = 0;
     }
@@ -315,8 +342,8 @@ void Variable::set(int narg, char **arg)
 
   // GETENV
   // remove pre-existing var if also style GETENV (allows it to be reset)
-  // num = 1, which = 1st value
-  // data = 1 value, string to eval
+  // num = 2, which = 1st value
+  // data = 2 values, 1st is env var name, 2nd is filled on retrieval
 
   } else if (strcmp(arg[1],"getenv") == 0) {
     if (narg != 3) error->all(FLERR,"Illegal variable command");
@@ -327,7 +354,7 @@ void Variable::set(int narg, char **arg)
     }
     if (nvar == maxvar) grow();
     style[nvar] = GETENV;
-    num[nvar] = 1;
+    num[nvar] = 2;
     which[nvar] = 0;
     pad[nvar] = 0;
     data[nvar] = new char*[num[nvar]];
@@ -363,6 +390,9 @@ void Variable::set(int narg, char **arg)
     if (narg != 4) error->all(FLERR,"Illegal variable command");
     if (find(arg[0]) >= 0) return;
     if (nvar == maxvar) grow();
+    if (!valid_double_format(arg[3]))
+      error->all(FLERR,"Variable format must contain at most one "
+                 "floating point conversion (e.g. %g, %10.4f)");
     style[nvar] = FORMAT;
     num[nvar] = 3;
     which[nvar] = 0;
@@ -509,7 +539,7 @@ void Variable::set(int narg, char **arg)
     if (ivar >= 0) {
       if (style[ivar] != INTERNAL)
         error->all(FLERR,"Cannot redefine variable as a different style");
-      dvalue[nvar] = input->numeric(FLERR,arg[2]);
+      dvalue[ivar] = input->numeric(FLERR,arg[2]);
       replaceflag = 1;
     } else {
       if (nvar == maxvar) grow();
@@ -653,10 +683,13 @@ int Variable::next(int narg, char **arg)
       delete random;
 
       FILE *fp = fopen("tmp.sparta.variable.lock","r");
+      if (fp == NULL) error->one(FLERR,"Could not open variable lock file for reading");
       int tmp = fscanf(fp,"%d",&nextindex);
+      if (tmp != 1) error->one(FLERR,"Failed to read index from variable lock file");
       //printf("READ %d %d\n",universe->me,nextindex);
       fclose(fp);
       fp = fopen("tmp.sparta.variable.lock","w");
+      if (fp == NULL) error->one(FLERR,"Could not open variable lock file for writing");
       fprintf(fp,"%d\n",nextindex+1);
       //printf("WRITE %d %d\n",universe->me,nextindex+1);
       fclose(fp);
@@ -718,11 +751,11 @@ char *Variable::retrieve(char *name)
 
   } else if (style[ivar] == LOOP || style[ivar] == ULOOP) {
     char result[16];
-    if (pad[ivar] == 0) sprintf(result,"%d",which[ivar]+1);
+    if (pad[ivar] == 0) snprintf(result,sizeof(result),"%d",which[ivar]+1);
     else {
       char padstr[16];
-      sprintf(padstr,"%%0%dd",pad[ivar]);
-      sprintf(result,padstr,which[ivar]+1);
+      snprintf(padstr,sizeof(padstr),"%%0%dd",pad[ivar]);
+      snprintf(result,sizeof(result),padstr,which[ivar]+1);
     }
     int n = strlen(result) + 1;
     delete [] data[ivar][0];
@@ -740,7 +773,7 @@ char *Variable::retrieve(char *name)
     if (jvar == -1) return NULL;
     if (!equal_style(jvar)) return NULL;
     double answer = compute_equal(jvar);
-    sprintf(data[ivar][2],data[ivar][1],answer);
+    snprintf(data[ivar][2],VALUELENGTH,data[ivar][1],answer);
     str = data[ivar][2];
 
   } else if (style[ivar] == GETENV) {
@@ -769,7 +802,7 @@ char *Variable::retrieve(char *name)
     if (strlong) str = strlong;
 
   } else if (style[ivar] == PARTICLE || style[ivar] == GRID ||
-	     style[ivar] == SURF) return NULL;
+             style[ivar] == SURF) return NULL;
 
   return str;
 }
@@ -834,14 +867,14 @@ void Variable::compute_particle(int ivar, double *result,
   int nlocal = particle->nlocal;
 
   if (sumflag == 0) {
-    int m = 0;
+    bigint m = 0;
     for (int i = 0; i < nlocal; i++) {
       result[m] = eval_tree(tree,i);
       m += stride;
     }
 
   } else {
-    int m = 0;
+    bigint m = 0;
     for (int i = 0; i < nlocal; i++) {
       result[m] += eval_tree(tree,i);
       m += stride;
@@ -877,14 +910,14 @@ void Variable::compute_grid(int ivar, double *result,
   int nglocal = grid->nlocal;
 
   if (sumflag == 0) {
-    int m = 0;
+    bigint m = 0;
     for (int i = 0; i < nglocal; i++) {
       result[m] = eval_tree(tree,i);
       m += stride;
     }
 
   } else {
-    int m = 0;
+    bigint m = 0;
     for (int i = 0; i < nglocal; i++) {
       result[m] += eval_tree(tree,i);
       m += stride;
@@ -922,14 +955,14 @@ void Variable::compute_surf(int ivar, double *result,
   int nsown = surf->nown;
 
   if (sumflag == 0) {
-    int m = 0;
+    bigint m = 0;
     for (int i = 0; i < nsown; i++) {
       result[m] = eval_tree(tree,i);
       m += stride;
     }
 
   } else {
-    int m = 0;
+    bigint m = 0;
     for (int i = 0; i < nsown; i++) {
       result[m] += eval_tree(tree,i);
       m += stride;
@@ -958,7 +991,7 @@ void Variable::internal_create(char *name, double value)
 {
   if (find(name) >= 0) {
     char str[128];
-    sprintf(str,"Creation of internal-style variable %s which already exists", name);
+    snprintf(str,sizeof(str),"Creation of internal-style variable %s which already exists", name);
     error->all(FLERR,str);
   }
 
@@ -973,7 +1006,7 @@ void Variable::internal_create(char *name, double value)
 
   if (!utils::is_id(name)) {
     char str[128];
-    sprintf(str,"Variable name %s must have only letters, numbers, or underscores", name);
+    snprintf(str,sizeof(str),"Variable name %s must have only letters, numbers, or underscores", name);
     error->all(FLERR,str);
   }
 
@@ -1140,8 +1173,12 @@ void Variable::remove(int n)
     pad[i-1] = pad[i];
     reader[i-1] = reader[i];
     data[i-1] = data[i];
+    dvalue[i-1] = dvalue[i];
+    pyindex[i-1] = pyindex[i];
+    eval_in_progress[i-1] = eval_in_progress[i];
   }
   nvar--;
+  reader[nvar] = NULL;
 }
 
 /* ----------------------------------------------------------------------
@@ -1216,8 +1253,8 @@ double Variable::evaluate(char *str, Tree **tree)
   char onechar;
   char *ptr;
 
-  double argstack[MAXLEVEL];
-  Tree *treestack[MAXLEVEL];
+  double argstack[MAXLEVEL+1];
+  Tree *treestack[MAXLEVEL+1];
   int opstack[MAXLEVEL];
   int nargstack = 0;
   int ntreestack = 0;
@@ -1324,8 +1361,10 @@ double Variable::evaluate(char *str, Tree **tree)
         strcpy(id,&word[2]);
 
         int icompute = modify->find_compute(id);
-        if (icompute < 0)
+        if (icompute < 0) {
+          delete [] id;
           error->all(FLERR,"Invalid compute ID in variable formula");
+        }
         Compute *compute = modify->compute[icompute];
         delete [] id;
 
@@ -1461,7 +1500,8 @@ double Variable::evaluate(char *str, Tree **tree)
 
           Tree *newtree = new Tree();
           newtree->type = ARRAY;
-          newtree->array = &compute->array_particle[0][index1-1];
+          newtree->array = compute->array_particle ?
+            &compute->array_particle[0][index1-1] : NULL;
           newtree->nstride = compute->size_per_particle_cols;
           treestack[ntreestack++] = newtree;
 
@@ -1527,12 +1567,13 @@ double Variable::evaluate(char *str, Tree **tree)
             newtree->array = add_storage(compute->vector_grid);
             newtree->nstride = 1;
           } else {
-            newtree->array = &compute->array_grid[0][index1-1];
+            newtree->array = compute->array_grid ?
+              &compute->array_grid[0][index1-1] : NULL;
             newtree->nstride = compute->size_per_grid_cols;
           }
           treestack[ntreestack++] = newtree;
 
-	// c_ID = vector from per-surf vector
+        // c_ID = vector from per-surf vector
 
         } else if (nbracket == 0 && compute->per_surf_flag &&
                    compute->size_per_surf_cols == 0) {
@@ -1548,15 +1589,15 @@ double Variable::evaluate(char *str, Tree **tree)
             compute->invoked_flag |= INVOKED_PER_SURF;
           }
 
-	  compute->post_process_surf();
+          compute->post_process_surf();
 
           Tree *newtree = new Tree();
           newtree->type = ARRAY;
           newtree->array = compute->vector_surf;
           newtree->nstride = 1;
           treestack[ntreestack++] = newtree;
-	
-	// c_ID[i] = vector from per-surf array
+
+        // c_ID[i] = vector from per-surf array
 
         } else if (nbracket == 1 && compute->per_surf_flag &&
                    compute->size_per_surf_cols > 0) {
@@ -1575,16 +1616,17 @@ double Variable::evaluate(char *str, Tree **tree)
             compute->invoked_flag |= INVOKED_PER_SURF;
           }
 
-	  compute->post_process_surf();
+          compute->post_process_surf();
 
           Tree *newtree = new Tree();
           newtree->type = ARRAY;
-	  newtree->array = &compute->array_surf[0][index1-1];
-	  newtree->nstride = compute->size_per_surf_cols;
+          newtree->array = compute->array_surf ?
+            &compute->array_surf[0][index1-1] : NULL;
+          newtree->nstride = compute->size_per_surf_cols;
           treestack[ntreestack++] = newtree;
 
-	// unrecognized compute
-	
+        // unrecognized compute
+
         } else error->all(FLERR,"Mismatched compute in variable formula");
 
       // ----------------
@@ -1601,7 +1643,10 @@ double Variable::evaluate(char *str, Tree **tree)
         strcpy(id,&word[2]);
 
         int ifix = modify->find_fix(id);
-        if (ifix < 0) error->all(FLERR,"Invalid fix ID in variable formula");
+        if (ifix < 0) {
+          delete [] id;
+          error->all(FLERR,"Invalid fix ID in variable formula");
+        }
         Fix *fix = modify->fix[ifix];
         delete [] id;
 
@@ -1682,9 +1727,9 @@ double Variable::evaluate(char *str, Tree **tree)
         } else if (nbracket == 0 && fix->per_particle_flag &&
                    fix->size_per_particle_cols == 0) {
 
-          if (tree == NULL)
-            error->all(FLERR,
-                       "Per-particle fix in equal-style variable formula");
+          if (tree == NULL || treestyle != PARTICLE)
+            error->all(FLERR,"Per-particle fix in "
+                       "non particle-style variable formula");
           if (update->runflag > 0 &&
               update->ntimestep % fix->per_particle_freq)
             error->all(FLERR,"Fix in variable not computed at compatible time");
@@ -1700,9 +1745,9 @@ double Variable::evaluate(char *str, Tree **tree)
         } else if (nbracket == 1 && fix->per_particle_flag &&
                    fix->size_per_particle_cols > 0) {
 
-          if (tree == NULL)
-            error->all(FLERR,
-                       "Per-particle fix in equal-style variable formula");
+          if (tree == NULL || treestyle != PARTICLE)
+            error->all(FLERR,"Per-particle fix in "
+                       "non particle-style variable formula");
           if (index1 > fix->size_per_particle_cols)
             error->all(FLERR,
                        "Variable formula fix array is accessed out-of-range");
@@ -1712,7 +1757,8 @@ double Variable::evaluate(char *str, Tree **tree)
 
           Tree *newtree = new Tree();
           newtree->type = ARRAY;
-          newtree->array = &fix->array_particle[0][index1-1];
+          newtree->array = fix->array_particle ?
+            &fix->array_particle[0][index1-1] : NULL;
           newtree->nstride = fix->size_per_particle_cols;
           treestack[ntreestack++] = newtree;
 
@@ -1751,7 +1797,8 @@ double Variable::evaluate(char *str, Tree **tree)
 
           Tree *newtree = new Tree();
           newtree->type = ARRAY;
-          newtree->array = &fix->array_grid[0][index1-1];
+          newtree->array = fix->array_grid ?
+            &fix->array_grid[0][index1-1] : NULL;
           newtree->nstride = fix->size_per_grid_cols;
           treestack[ntreestack++] = newtree;
 
@@ -1790,13 +1837,14 @@ double Variable::evaluate(char *str, Tree **tree)
 
           Tree *newtree = new Tree();
           newtree->type = ARRAY;
-          newtree->array = &fix->array_surf[0][index1-1];
+          newtree->array = fix->array_surf ?
+            &fix->array_surf[0][index1-1] : NULL;
           newtree->nstride = fix->size_per_surf_cols;
           treestack[ntreestack++] = newtree;
 
-	// unrecognized fix
-	
-	} else error->all(FLERR,"Mismatched fix in variable formula");
+        // unrecognized fix
+
+        } else error->all(FLERR,"Mismatched fix in variable formula");
 
       // ----------------
       // custom per-particle, per-grid, per-surf data
@@ -1810,45 +1858,60 @@ double Variable::evaluate(char *str, Tree **tree)
           error->all(FLERR,
                      "Custom attribute evaluation before simulation box is defined");
 
-	int cwhich;
-	if (strncmp(word,"p_",2) == 0) cwhich = PARTICLE_CUSTOM;
-	else if (strncmp(word,"g_",2) == 0) cwhich = GRID_CUSTOM;
-	else if (strncmp(word,"s_",2) == 0) cwhich = SURF_CUSTOM;
-	
+        int cwhich;
+        if (strncmp(word,"p_",2) == 0) cwhich = PARTICLE_CUSTOM;
+        else if (strncmp(word,"g_",2) == 0) cwhich = GRID_CUSTOM;
+        else if (strncmp(word,"s_",2) == 0) cwhich = SURF_CUSTOM;
+
+        custom_sync(cwhich);
+
+
         n = strlen(word) - 2 + 1;
         char *id = new char[n];
         strcpy(id,&word[2]);
 
-	int icustom,size,type;
-	if (cwhich == PARTICLE_CUSTOM) {
-	  if (tree == NULL || treestyle != PARTICLE)
-	    error->all(FLERR,"Per-particle custom attribute in "
-		       "non particle-style variable formula");
-	  icustom = particle->find_custom(id);
-	  if (icustom < 0)
-	    error->all(FLERR,"Invalid custom attribute ID in variable formula");
-	  size = particle->esize[icustom];
-	  type = particle->etype[icustom];
-	} else if (cwhich == GRID_CUSTOM) {
-	  if (tree == NULL || treestyle != GRID)
-	    error->all(FLERR,"Per-grid custom attribute in "
-		       "non grid-style variable formula");
-	  icustom = grid->find_custom(id);
-	  if (icustom < 0)
-	    error->all(FLERR,"Invalid custom attribute ID in variable formula");
-	  size = grid->esize[icustom];
-	  type = grid->etype[icustom];
-	} else if (cwhich == SURF_CUSTOM) {
-	  if (tree == NULL || treestyle != SURF)
-	    error->all(FLERR,"Per-surf custom attribute in "
-		       "non surf-style variable formula");
-	  icustom = surf->find_custom(id);
-	  if (icustom < 0)
-	    error->all(FLERR,"Invalid custom attribute ID in variable formula");
-	  size = surf->esize[icustom];
-	  type = surf->etype[icustom];
-	}
-	
+        int icustom,size,type;
+        if (cwhich == PARTICLE_CUSTOM) {
+          if (tree == NULL || treestyle != PARTICLE) {
+            delete [] id;
+            error->all(FLERR,"Per-particle custom attribute in "
+                       "non particle-style variable formula");
+          }
+          icustom = particle->find_custom(id);
+          if (icustom < 0) {
+            delete [] id;
+            error->all(FLERR,"Invalid custom attribute ID in variable formula");
+          }
+          size = particle->esize[icustom];
+          type = particle->etype[icustom];
+        } else if (cwhich == GRID_CUSTOM) {
+          if (tree == NULL || treestyle != GRID) {
+            delete [] id;
+            error->all(FLERR,"Per-grid custom attribute in "
+                       "non grid-style variable formula");
+          }
+          icustom = grid->find_custom(id);
+          if (icustom < 0) {
+            delete [] id;
+            error->all(FLERR,"Invalid custom attribute ID in variable formula");
+          }
+          size = grid->esize[icustom];
+          type = grid->etype[icustom];
+        } else if (cwhich == SURF_CUSTOM) {
+          if (tree == NULL || treestyle != SURF) {
+            delete [] id;
+            error->all(FLERR,"Per-surf custom attribute in "
+                       "non surf-style variable formula");
+          }
+          icustom = surf->find_custom(id);
+          if (icustom < 0) {
+            delete [] id;
+            error->all(FLERR,"Invalid custom attribute ID in variable formula");
+          }
+          size = surf->esize[icustom];
+          type = surf->etype[icustom];
+        }
+
         delete [] id;
 
         // parse zero or one or two trailing brackets
@@ -1869,65 +1932,71 @@ double Variable::evaluate(char *str, Tree **tree)
             i = ptr-str+1;
           }
         }
-	
-	if (nbracket == 0 && size == 0) {
 
-	  Tree *newtree = new Tree();
-	  if (type == INT) {
-	    newtree->type = ARRAYINT;
-	    if (cwhich == PARTICLE_CUSTOM)
-	      newtree->iarray = particle->eivec[particle->ewhich[icustom]];
-	    else if (cwhich == GRID_CUSTOM)
-	      newtree->iarray = grid->eivec[grid->ewhich[icustom]];
-	    else if (cwhich == SURF_CUSTOM)
-	      newtree->iarray = surf->eivec[surf->ewhich[icustom]];
-	  } else if (type == DOUBLE) {
-	    newtree->type = ARRAY;
-	    if (cwhich == PARTICLE_CUSTOM)
-	      newtree->array = particle->edvec[particle->ewhich[icustom]];
-	    else if (cwhich == GRID_CUSTOM)
-	      newtree->array = grid->edvec[grid->ewhich[icustom]];
-	    else if (cwhich == SURF_CUSTOM)
-	      newtree->array = surf->edvec[surf->ewhich[icustom]];
-	  }
-	  newtree->nstride = 1;
-	  treestack[ntreestack++] = newtree;
-	
-	} else if (nbracket == 1 && size > 0) {
+        if (nbracket == 0 && size == 0) {
 
-	  if (index1 < 1 || index1 > size)
-	    error->all(FLERR,"Custom attribute in variable formula is "
-		       "accessed out-of-range");
+          Tree *newtree = new Tree();
+          if (type == INT) {
+            newtree->type = ARRAYINT;
+            if (cwhich == PARTICLE_CUSTOM)
+              newtree->iarray = particle->eivec[particle->ewhich[icustom]];
+            else if (cwhich == GRID_CUSTOM)
+              newtree->iarray = grid->eivec[grid->ewhich[icustom]];
+            else if (cwhich == SURF_CUSTOM)
+              newtree->iarray = surf->eivec[surf->ewhich[icustom]];
+          } else if (type == DOUBLE) {
+            newtree->type = ARRAY;
+            if (cwhich == PARTICLE_CUSTOM)
+              newtree->array = particle->edvec[particle->ewhich[icustom]];
+            else if (cwhich == GRID_CUSTOM)
+              newtree->array = grid->edvec[grid->ewhich[icustom]];
+            else if (cwhich == SURF_CUSTOM)
+              newtree->array = surf->edvec[surf->ewhich[icustom]];
+          }
+          newtree->nstride = 1;
+          treestack[ntreestack++] = newtree;
 
-	  // ptr to column index1-1 of the Nentity x size array
-	  // with nstride = size, evaluation walks down that column
+        } else if (nbracket == 1 && size > 0) {
 
-	  Tree *newtree = new Tree();
-	  if (type == INT) {
-	    newtree->type = ARRAYINT;
-	    if (cwhich == PARTICLE_CUSTOM)
-	      newtree->iarray =
-		&particle->eiarray[particle->ewhich[icustom]][0][index1-1];
-	    else if (cwhich == GRID_CUSTOM)
-	      newtree->iarray = &grid->eiarray[grid->ewhich[icustom]][0][index1-1];
-	    else if (cwhich == SURF_CUSTOM)
-	      newtree->iarray = &surf->eiarray[surf->ewhich[icustom]][0][index1-1];
-	  } else if (type == DOUBLE) {
-	    newtree->type = ARRAY;
-	    if (cwhich == PARTICLE_CUSTOM)
-	      newtree->array =
-		&particle->edarray[particle->ewhich[icustom]][0][index1-1];
-	    else if (cwhich == GRID_CUSTOM)
-	      newtree->array = &grid->edarray[grid->ewhich[icustom]][0][index1-1];
-	    else if (cwhich == SURF_CUSTOM)
-	      newtree->array = &surf->edarray[surf->ewhich[icustom]][0][index1-1];
-	  }
-	  newtree->nstride = size;
-	  treestack[ntreestack++] = newtree;
+          if (index1 < 1 || index1 > size)
+            error->all(FLERR,"Custom attribute in variable formula is "
+                       "accessed out-of-range");
 
-	// unrecognized custom attribute
-	
-	} else error->all(FLERR,"Mismatched custom attribute in variable formula");
+          // ptr to column index1-1 of the Nentity x size array
+          // with nstride = size, evaluation walks down that column
+
+          Tree *newtree = new Tree();
+          if (type == INT) {
+            newtree->type = ARRAYINT;
+            if (cwhich == PARTICLE_CUSTOM)
+              newtree->iarray =
+                particle->eiarray[particle->ewhich[icustom]] ?
+            &particle->eiarray[particle->ewhich[icustom]][0][index1-1] : NULL;
+            else if (cwhich == GRID_CUSTOM)
+              newtree->iarray = grid->eiarray[grid->ewhich[icustom]] ?
+            &grid->eiarray[grid->ewhich[icustom]][0][index1-1] : NULL;
+            else if (cwhich == SURF_CUSTOM)
+              newtree->iarray = surf->eiarray[surf->ewhich[icustom]] ?
+            &surf->eiarray[surf->ewhich[icustom]][0][index1-1] : NULL;
+          } else if (type == DOUBLE) {
+            newtree->type = ARRAY;
+            if (cwhich == PARTICLE_CUSTOM)
+              newtree->array =
+                particle->edarray[particle->ewhich[icustom]] ?
+            &particle->edarray[particle->ewhich[icustom]][0][index1-1] : NULL;
+            else if (cwhich == GRID_CUSTOM)
+              newtree->array = grid->edarray[grid->ewhich[icustom]] ?
+            &grid->edarray[grid->ewhich[icustom]][0][index1-1] : NULL;
+            else if (cwhich == SURF_CUSTOM)
+              newtree->array = surf->edarray[surf->ewhich[icustom]] ?
+            &surf->edarray[surf->ewhich[icustom]][0][index1-1] : NULL;
+          }
+          newtree->nstride = size;
+          treestack[ntreestack++] = newtree;
+
+        // unrecognized custom attribute
+
+        } else error->all(FLERR,"Mismatched custom attribute in variable formula");
 
       // ----------------
       // surface collide model
@@ -1943,8 +2012,10 @@ double Variable::evaluate(char *str, Tree **tree)
         strcpy(id,&word[3]);
 
         int isc = surf->find_collide(id);
-        if (isc < 0)
+        if (isc < 0) {
+          delete [] id;
           error->all(FLERR,"Invalid surf collide ID in variable formula");
+        }
         SurfCollide *sc = surf->sc[isc];
         delete [] id;
 
@@ -1998,8 +2069,10 @@ double Variable::evaluate(char *str, Tree **tree)
         strcpy(id,&word[3]);
 
         int isr = surf->find_react(id);
-        if (isr < 0)
+        if (isr < 0) {
+          delete [] id;
           error->all(FLERR,"Invalid surf reaction ID in variable formula");
+        }
         SurfReact *sr = surf->sr[isr];
         delete [] id;
 
@@ -2050,10 +2123,14 @@ double Variable::evaluate(char *str, Tree **tree)
         strcpy(id,&word[2]);
 
         int ivar = find(id);
-        if (ivar < 0)
+        if (ivar < 0) {
+          delete [] id;
           error->all(FLERR,"Invalid variable name in variable formula");
-        if (eval_in_progress[ivar])
+        }
+        if (eval_in_progress[ivar]) {
+          delete [] id;
           error->all(FLERR,"Variable has circular dependency");
+        }
 
         // parse zero or one trailing brackets
         // point i beyond last bracket
@@ -2088,8 +2165,10 @@ double Variable::evaluate(char *str, Tree **tree)
                    style[ivar] != GRID && style[ivar] != SURF) {
 
           char *var = retrieve(id);
-          if (var == NULL)
+          if (var == NULL) {
+            delete [] id;
             error->all(FLERR,"Invalid variable evaluation in variable formula");
+          }
           if (tree) {
             Tree *newtree = new Tree();
             newtree->type = VALUE;
@@ -2102,9 +2181,11 @@ double Variable::evaluate(char *str, Tree **tree)
 
         } else if (nbracket == 0 && style[ivar] == PARTICLE) {
 
-          if (tree == NULL || treestyle != PARTICLE)
+          if (tree == NULL || treestyle != PARTICLE) {
+            delete [] id;
             error->all(FLERR,"Per-particle variable in "
                        "non particle-style variable formula");
+          }
           Tree *newtree;
           evaluate(data[ivar][0],&newtree);
           treestack[ntreestack++] = newtree;
@@ -2114,9 +2195,11 @@ double Variable::evaluate(char *str, Tree **tree)
 
         } else if (nbracket == 0 && style[ivar] == GRID) {
 
-          if (tree == NULL || treestyle != GRID)
+          if (tree == NULL || treestyle != GRID) {
+            delete [] id;
             error->all(FLERR,"Per-grid variable in "
                        "non grid-style variable formula");
+          }
           Tree *newtree;
           evaluate(data[ivar][0],&newtree);
           treestack[ntreestack++] = newtree;
@@ -2126,16 +2209,21 @@ double Variable::evaluate(char *str, Tree **tree)
 
         } else if (nbracket == 0 && style[ivar] == SURF) {
 
-          if (tree == NULL || treestyle != SURF)
+          if (tree == NULL || treestyle != SURF) {
+            delete [] id;
             error->all(FLERR,"Per-surf variable in "
                        "non surf-style variable formula");
+          }
           Tree *newtree;
           evaluate(data[ivar][0],&newtree);
           treestack[ntreestack++] = newtree;
 
-	// unrecognized variable
-	
-        } else error->all(FLERR,"Mismatched variable in variable formula");
+        // unrecognized variable
+
+        } else {
+          delete [] id;
+          error->all(FLERR,"Mismatched variable in variable formula");
+        }
 
         delete [] id;
 
@@ -2268,10 +2356,14 @@ double Variable::evaluate(char *str, Tree **tree)
       i++;
 
       if (op == SUBTRACT && expect == ARG) {
+        if (nopstack == MAXLEVEL)
+          error->all(FLERR,"Too many levels in variable formula");
         opstack[nopstack++] = UNARY;
         continue;
       }
       if (op == NOT && expect == ARG) {
+        if (nopstack == MAXLEVEL)
+          error->all(FLERR,"Too many levels in variable formula");
         opstack[nopstack++] = op;
         continue;
       }
@@ -2288,7 +2380,7 @@ double Variable::evaluate(char *str, Tree **tree)
         if (tree) {
           Tree *newtree = new Tree();
           newtree->type = opprevious;
-          if (opprevious == UNARY) {
+          if (opprevious == UNARY || opprevious == NOT) {
             newtree->first = treestack[--ntreestack];
           } else {
             newtree->second = treestack[--ntreestack];
@@ -2316,9 +2408,10 @@ double Variable::evaluate(char *str, Tree **tree)
               error->one(FLERR,"Modulo 0 in variable formula");
             argstack[nargstack++] = fmod(value1,value2);
           } else if (opprevious == CARAT) {
-            if (value2 == 0.0)
-              error->one(FLERR,"Power by 0 in variable formula");
-            argstack[nargstack++] = pow(value1,value2);
+            if (value2 == 0.0) argstack[nargstack++] = 1.0;
+            else if (value1 == 0.0 && value2 < 0.0)
+              error->one(FLERR,"Invalid power expression in variable formula");
+            else argstack[nargstack++] = pow(value1,value2);
           } else if (opprevious == UNARY) {
             argstack[nargstack++] = -value2;
           } else if (opprevious == NOT) {
@@ -2358,6 +2451,8 @@ double Variable::evaluate(char *str, Tree **tree)
 
       // push current operation onto stack
 
+      if (nopstack == MAXLEVEL)
+        error->all(FLERR,"Too many levels in variable formula");
       opstack[nopstack++] = op;
 
     } else error->all(FLERR,"Invalid syntax in variable formula");
@@ -2454,8 +2549,10 @@ double Variable::collapse_tree(Tree *tree)
     arg2 = collapse_tree(tree->second);
     if (tree->first->type != VALUE || tree->second->type != VALUE) return 0.0;
     tree->type = VALUE;
-    if (arg2 == 0.0) error->one(FLERR,"Power by 0 in variable formula");
-    tree->value = pow(arg1,arg2);
+    if (arg1 == 0.0 && arg2 < 0.0)
+      error->one(FLERR,"Invalid power expression in variable formula");
+    if (arg2 == 0.0) tree->value = 1.0;
+    else tree->value = pow(arg1,arg2);
     return tree->value;
   }
 
@@ -2900,8 +2997,11 @@ double Variable::eval_tree(Tree *tree, int i)
   }
   if (tree->type == CARAT) {
     double exponent = eval_tree(tree->second,i);
-    if (exponent == 0.0) error->one(FLERR,"Power by 0 in variable formula");
-    return pow(eval_tree(tree->first,i),exponent);
+    double base = eval_tree(tree->first,i);
+    if (base == 0.0 && exponent < 0.0)
+      error->one(FLERR,"Invalid power expression in variable formula");
+    if (exponent == 0.0) return 1.0;
+    return pow(base,exponent);
   }
   if (tree->type == UNARY) return -eval_tree(tree->first,i);
 
@@ -3197,7 +3297,7 @@ int Variable::int_between_brackets(char *&ptr, int varallow, const char *caller)
     while (*ptr && *ptr != ']') {
       if (!isdigit(*ptr)) {
         char str[128];
-        sprintf(str,"Non digit character between brackets in %s",caller);
+        snprintf(str,sizeof(str),"Non digit character between brackets in %s",caller);
         error->all(FLERR,str);
       }
       ptr++;
@@ -3206,12 +3306,12 @@ int Variable::int_between_brackets(char *&ptr, int varallow, const char *caller)
 
   if (*ptr != ']') {
     char str[128];
-    sprintf(str,"Mismatched brackets in %s",caller);
+    snprintf(str,sizeof(str),"Mismatched brackets in %s",caller);
     error->all(FLERR,str);
   }
   if (ptr == start) {
     char str[128];
-    sprintf(str,"Empty brackets in %s",caller);
+    snprintf(str,sizeof(str),"Empty brackets in %s",caller);
     error->all(FLERR,str);
   }
 
@@ -3238,9 +3338,9 @@ int Variable::int_between_brackets(char *&ptr, int varallow, const char *caller)
 
   *ptr = ']';
 
-  if (index == 0) {
+  if (index <= 0) {
     char str[128];
-    sprintf(str,"Index between brackets must be positive in %s",caller);
+    snprintf(str,sizeof(str),"Index between brackets must be positive in %s",caller);
     error->all(FLERR,str);
   }
   return index;
@@ -3424,7 +3524,7 @@ int Variable::math_function(char *word, char *contents, Tree **tree,
       if (randomequal == NULL) {
         randomequal = new RanKnuth(update->ranmaster->uniform());
         double seed = update->ranmaster->uniform();
-        randomequal->reset(seed,me,100);
+        randomequal->reset(seed,0,100);
       }
       argstack[nargstack++] = randomequal->uniform()*(value2-value1) + value1;
     }
@@ -3438,7 +3538,7 @@ int Variable::math_function(char *word, char *contents, Tree **tree,
       if (randomequal == NULL) {
         randomequal = new RanKnuth(update->ranmaster->uniform());
         double seed = update->ranmaster->uniform();
-        randomequal->reset(seed,me,100);
+        randomequal->reset(seed,0,100);
       }
       argstack[nargstack++] = value1 + value2*randomequal->gaussian();
     }
@@ -3550,7 +3650,7 @@ int Variable::math_function(char *word, char *contents, Tree **tree,
       error->all(FLERR,"Invalid math function in variable formula");
     if (update->runflag == 0)
       error->all(FLERR,"Cannot use swiggle in variable formula between runs");
-    if (tree) newtree->type = CWIGGLE;
+    if (tree) newtree->type = SWIGGLE;
     else {
       if (values[0] == 0.0)
         error->all(FLERR,"Invalid math function in variable formula");
@@ -3584,7 +3684,7 @@ int Variable::math_function(char *word, char *contents, Tree **tree,
     // pyvar = index of python-style variable which invokes Python function
 
     int pyvar = find(&word[3]);
-    if (style[pyvar] != PYTHON)
+    if (pyvar < 0 || style[pyvar] != PYTHON)
       error->all(FLERR,"Invalid python function variable name");
 
     // check that wrapper matches Python function
@@ -3645,7 +3745,7 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
   if (strcmp(word,"sum") && strcmp(word,"min") && strcmp(word,"max") &&
       strcmp(word,"ave") && strcmp(word,"trap") && strcmp(word,"slope") &&
       strcmp(word,"next") && strcmp(word,"grid2part") &&
-      strcmp(word,"is_file"))
+      strcmp(word,"is_file") && strcmp(word,"extract_setting"))
     return 0;
 
   // parse contents for arg1,arg2,arg3 separated by commas
@@ -3797,7 +3897,8 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
         }
         j += nstride;
       }
-      if (method == TRAP) value -= 0.5*vec[0] + 0.5*vec[nvec-1];
+      if (method == TRAP && nvec > 0)
+        value -= 0.5*vec[0] + 0.5*vec[(bigint) (nvec-1)*nstride];
     }
 
     if (fix) {
@@ -3819,7 +3920,7 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
           sxy += xvalue*one;
         }
       }
-      if (method == TRAP) {
+      if (method == TRAP && nvec > 0) {
         if (index) value -= 0.5*fix->compute_array(0,index-1) +
                      0.5*fix->compute_array(nvec-1,index-1);
         else value -= 0.5*fix->compute_vector(0) +
@@ -3830,9 +3931,9 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
     if (method == AVE) value /= nvec;
 
     if (method == SLOPE) {
-      double numerator = sxy - sx*sy;
-      double denominator = sxx - sx*sx;
-      if (denominator != 0.0) value = numerator/denominator / nvec;
+      double numerator = nvec*sxy - sx*sy;
+      double denominator = nvec*sxx - sx*sx;
+      if (denominator != 0.0) value = numerator/denominator / (nvec-1);
       else value = BIG;
     }
 
@@ -3954,7 +4055,8 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
           newtree->array = add_storage(compute->vector_grid);
           newtree->nstride = 1;
         } else {
-          newtree->array = &compute->array_grid[0][index-1];
+          newtree->array = compute->array_grid ?
+            &compute->array_grid[0][index-1] : NULL;
           newtree->nstride = compute->size_per_grid_cols;
         }
         treestack[ntreestack++] = newtree;
@@ -3992,8 +4094,9 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
           error->all(FLERR,"Variable formula fix array is accessed out-of-range");
 
         Tree *newtree = new Tree();
-        newtree->type = ARRAY;
-        newtree->array = &fix->array_grid[0][index-1];
+        newtree->type = PARTGRIDARRAY;
+        newtree->array = fix->array_grid ?
+          &fix->array_grid[0][index-1] : NULL;
         newtree->nstride = fix->size_per_grid_cols;
         treestack[ntreestack++] = newtree;
 
@@ -4007,6 +4110,37 @@ int Variable::special_function(char *word, char *contents, Tree **tree,
     FILE *fp = fopen(arg1,"r");
     value = (fp == nullptr) ? 0.0 : 1.0;
     if (fp) fclose(fp);
+
+    // save value in tree or on argstack
+
+    if (tree) {
+      Tree *newtree = new Tree();
+      newtree->type = VALUE;
+      newtree->value = value;
+      treestack[ntreestack++] = newtree;
+    } else argstack[nargstack++] = value;
+
+  // extract_setting(name) = an integer setting of the running simulation,
+  //   via the same sparta_extract_setting() the library interface exposes.
+  // this is how a script asks for something the input script itself cannot
+  //   otherwise see, such as the number of MPI ranks it is running on.
+  // the library function returns -1 for a name it does not know, and no
+  //   setting it does know is negative, so -1 is an unambiguous error
+
+  } else if (strcmp(word,"extract_setting") == 0) {
+    if (narg != 1)
+      error->all(FLERR,
+                 "Invalid extract_setting() special function in "
+                 "variable formula");
+
+    int ivalue = sparta_extract_setting((void *) sparta,arg1);
+    if (ivalue < 0) {
+      char str[128];
+      snprintf(str,128,"Unknown setting %s in extract_setting() "
+               "special function in variable formula",arg1);
+      error->all(FLERR,str);
+    }
+    value = ivalue;
 
     // save value in tree or on argstack
 
@@ -4072,38 +4206,54 @@ void Variable::particle_vector(char *word, Tree **tree,
   newtree->nstride = sizeof(Particle::OnePart);
   treestack[ntreestack++] = newtree;
 
+  // field addresses are taken from a template particle, since the
+  //   particle array may not exist yet (no particles created);
+  //   the tree is then evaluated over zero particles
+
+  Particle::OnePart tmpl;
+  memset(&tmpl,0,sizeof(Particle::OnePart));
+  char *base = (char *) &tmpl;
+  char *pbase = (char *) particles;
+  size_t offset;
+
   if (strcmp(word,"x") == 0)
-    newtree->carray = (char *) &particles[0].x[0];
+    offset = (char *) &tmpl.x[0] - base;
   else if (strcmp(word,"y") == 0)
-    newtree->carray = (char *) &particles[0].x[1];
+    offset = (char *) &tmpl.x[1] - base;
   else if (strcmp(word,"z") == 0)
-    newtree->carray = (char *) &particles[0].x[2];
+    offset = (char *) &tmpl.x[2] - base;
   else if (strcmp(word,"vx") == 0)
-    newtree->carray = (char *) &particles[0].v[0];
+    offset = (char *) &tmpl.v[0] - base;
   else if (strcmp(word,"vy") == 0)
-    newtree->carray = (char *) &particles[0].v[1];
+    offset = (char *) &tmpl.v[1] - base;
   else if (strcmp(word,"vz") == 0)
-    newtree->carray = (char *) &particles[0].v[2];
+    offset = (char *) &tmpl.v[2] - base;
 
   else if (strcmp(word,"id") == 0) {
     newtree->type = PARTARRAYINT;
-    newtree->carray = (char *) &particles[0].id;
+    offset = (char *) &tmpl.id - base;
   } else if (strcmp(word,"type") == 0) {
     newtree->type = PARTARRAYINT;
-    newtree->carray = (char *) &particles[0].ispecies;
+    offset = (char *) &tmpl.ispecies - base;
   } else if (strcmp(word,"mass") == 0) {
     newtree->type = SPECARRAY;
     newtree->nstride = sizeof(Particle::Species);
     newtree->carray = (char *) &species[0].mass;
+    return;
   } else if (strcmp(word,"q") == 0) {
     newtree->type = SPECARRAY;
     newtree->nstride = sizeof(Particle::Species);
     newtree->carray = (char *) &species[0].charge;
+    return;
   } else if (strcmp(word,"mu") == 0) {
     newtree->type = SPECARRAY;
     newtree->nstride = sizeof(Particle::Species);
     newtree->carray = (char *) &species[0].magmoment;
-  }
+    return;
+  } else return;
+
+  if (pbase) newtree->carray = pbase + offset;
+  else newtree->carray = NULL;
 }
 
 /* ----------------------------------------------------------------------
@@ -4253,7 +4403,7 @@ double *Variable::add_storage(double *cvec)
     memory->create(vec_storage[nvec_storage],n,"variable:vec_storage");
   }
 
-  memcpy(vec_storage[nvec_storage],cvec,n*sizeof(double));
+  if (n) memcpy(vec_storage[nvec_storage],cvec,n*sizeof(double));
   nvec_storage++;
 
   return vec_storage[nvec_storage-1];
@@ -4297,7 +4447,7 @@ double Variable::evaluate_boolean(char *str)
     char *str;         // stored string
   };
 
-  Arg argstack[MAXLEVEL];
+  Arg argstack[MAXLEVEL+1];
   int opstack[MAXLEVEL];
   int nargstack = 0;
   int nopstack = 0;
@@ -4424,6 +4574,8 @@ double Variable::evaluate_boolean(char *str)
       i++;
 
       if (op == NOT && expect == ARG) {
+        if (nopstack == MAXLEVEL)
+          error->all(FLERR,"Too many levels in variable formula");
         opstack[nopstack++] = op;
         continue;
       }
@@ -4478,27 +4630,33 @@ double Variable::evaluate_boolean(char *str)
             delete [] str2;
           }
         } else if (opprevious == LT) {
-          if (flag2) error->all(FLERR,"Invalid Boolean syntax in if command");
+          if (flag1 || flag2)
+            error->all(FLERR,"Invalid Boolean syntax in if command");
           if (value1 < value2) argstack[nargstack].value = 1.0;
           else argstack[nargstack].value = 0.0;
         } else if (opprevious == LE) {
-          if (flag2) error->all(FLERR,"Invalid Boolean syntax in if command");
+          if (flag1 || flag2)
+            error->all(FLERR,"Invalid Boolean syntax in if command");
           if (value1 <= value2) argstack[nargstack].value = 1.0;
           else argstack[nargstack].value = 0.0;
         } else if (opprevious == GT) {
-          if (flag2) error->all(FLERR,"Invalid Boolean syntax in if command");
+          if (flag1 || flag2)
+            error->all(FLERR,"Invalid Boolean syntax in if command");
           if (value1 > value2) argstack[nargstack].value = 1.0;
           else argstack[nargstack].value = 0.0;
         } else if (opprevious == GE) {
-          if (flag2) error->all(FLERR,"Invalid Boolean syntax in if command");
+          if (flag1 || flag2)
+            error->all(FLERR,"Invalid Boolean syntax in if command");
           if (value1 >= value2) argstack[nargstack].value = 1.0;
           else argstack[nargstack].value = 0.0;
         } else if (opprevious == AND) {
-          if (flag2) error->all(FLERR,"Invalid Boolean syntax in if command");
+          if (flag1 || flag2)
+            error->all(FLERR,"Invalid Boolean syntax in if command");
           if (value1 != 0.0 && value2 != 0.0) argstack[nargstack].value = 1.0;
           else argstack[nargstack].value = 0.0;
         } else if (opprevious == OR) {
-          if (flag2) error->all(FLERR,"Invalid Boolean syntax in if command");
+          if (flag1 || flag2)
+            error->all(FLERR,"Invalid Boolean syntax in if command");
           if (value1 != 0.0 || value2 != 0.0) argstack[nargstack].value = 1.0;
           else argstack[nargstack].value = 0.0;
         }
@@ -4512,6 +4670,8 @@ double Variable::evaluate_boolean(char *str)
 
       // push current operation onto stack
 
+      if (nopstack == MAXLEVEL)
+        error->all(FLERR,"Too many levels in variable formula");
       opstack[nopstack++] = op;
 
     } else error->all(FLERR,"Invalid Boolean syntax in if command");
@@ -4519,6 +4679,7 @@ double Variable::evaluate_boolean(char *str)
 
   if (nopstack) error->all(FLERR,"Invalid Boolean syntax in if command");
   if (nargstack != 1) error->all(FLERR,"Invalid Boolean syntax in if command");
+  if (argstack[0].flag) error->all(FLERR,"Invalid Boolean syntax in if command");
   return argstack[0].value;
 }
 
@@ -4537,7 +4698,7 @@ VarReader::VarReader(SPARTA *sparta, char *, char *file, int flag) :
     fp = fopen(file,"r");
     if (fp == NULL) {
       char str[128];
-      sprintf(str,"Cannot open file variable file %s",file);
+      snprintf(str,sizeof(str),"Cannot open file variable file %s",file);
       error->one(FLERR,str);
     }
   } else fp = NULL;

@@ -103,8 +103,10 @@ FixAveGrid::FixAveGrid(SPARTA *sparta, int narg, char **arg) :
 
     char *ptr = strchr(suffix,'[');
     if (ptr) {
-      if (suffix[strlen(suffix)-1] != ']')
+      if (suffix[strlen(suffix)-1] != ']') {
+        delete [] suffix;
         error->all(FLERR,"Illegal fix ave/grid command");
+      }
       argindex[i] = atoi(ptr+1);
       *ptr = '\0';
     } else argindex[i] = 0;
@@ -202,7 +204,7 @@ FixAveGrid::FixAveGrid(SPARTA *sparta, int narg, char **arg) :
         error->all(FLERR,"Fix ave/grid custom attribute is not an array");
       if (argindex[i] && argindex[i] > grid->esize[icustom])
         error->all(FLERR,"Fix ave/grid custom attribute array is "
-		   "accessed out-of-range");
+                   "accessed out-of-range");
     }
   }
 
@@ -553,13 +555,15 @@ void FixAveGrid::end_of_step()
 
       } else if (which[m] == VARIABLE) {
         k = umap[m][0];
-        input->variable->compute_grid(n,&tally[0][k],ntotal,1);
+        double *tptr = NULL;
+        if (tally) tptr = &tally[0][k];
+        input->variable->compute_grid(n,tptr,ntotal,1);
 
       // access custom attribute
 
       } else if (which[m] == CUSTOM) {
         k = umap[m][0];
-	if (j == 0) {
+        if (j == 0) {
           if (grid->etype[n] == INT) {
             int *custom_vector = grid->eivec[grid->ewhich[n]];
             for (i = 0; i < nglocal; i++) tally[i][k] += custom_vector[i];
@@ -567,8 +571,8 @@ void FixAveGrid::end_of_step()
             double *custom_vector = grid->edvec[grid->ewhich[n]];
             for (i = 0; i < nglocal; i++) tally[i][k] += custom_vector[i];
           }
-	} else {
-	  int jm1 = j - 1;
+        } else {
+          int jm1 = j - 1;
           if (grid->etype[n] == INT) {
             int **custom_array = grid->eiarray[grid->ewhich[n]];
             for (i = 0; i < nglocal; i++) tally[i][k] += custom_array[i][jm1];
@@ -576,7 +580,7 @@ void FixAveGrid::end_of_step()
             double **custom_array = grid->edarray[grid->ewhich[n]];
             for (i = 0; i < nglocal; i++) tally[i][k] += custom_array[i][jm1];
           }
-	}
+        }
       }
     }
 
@@ -1015,11 +1019,11 @@ void FixAveGrid::grow_tally()
 double FixAveGrid::memory_usage()
 {
   double bytes = 0.0;
-  bytes += maxgrid*nvalues * sizeof(double);    // vector or array grid
-  if (flavor == PERGRID) bytes += ntotal*maxgrid * sizeof(double);
+  bytes += (bigint) maxgrid*nvalues * sizeof(double);    // vector or array grid
+  if (flavor == PERGRID) bytes += (bigint) ntotal*maxgrid * sizeof(double);
   if (flavor == PERGRIDSURF) {
     bytes += maxtallyID * sizeof(surfint);
-    bytes += nvalues*maxtallyID * sizeof(double);
+    bytes += (bigint) nvalues*maxtallyID * sizeof(double);
   }
   return bytes;
 }

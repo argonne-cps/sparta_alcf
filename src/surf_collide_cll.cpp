@@ -134,13 +134,6 @@ SurfCollideCLL::SurfCollideCLL(SPARTA *sparta, int narg, char **arg) :
 
 /* ---------------------------------------------------------------------- */
 
-SurfCollideCLL::~SurfCollideCLL()
-{
-  delete random;
-}
-
-/* ---------------------------------------------------------------------- */
-
 void SurfCollideCLL::init()
 {
   SurfCollide::init();
@@ -325,7 +318,7 @@ void SurfCollideCLL::cll(Particle::OnePart *p, double *norm)
         dot /= vrm;
         do {
           do {
-            beta_un = (6.0*random->gaussian() - 3.0);
+            beta_un = (6.0*random->uniform() - 3.0);
           } while (beta_un + dot < 0.0);
           normalized_distbn_fn = 2.0 * (beta_un + dot) /
             (dot + sqrt(dot*dot + 2.0)) *
@@ -444,8 +437,8 @@ void SurfCollideCLL::wrapper(Particle::OnePart *p, double *norm,
     acc_rot = coeffs[3];
     acc_vib = coeffs[4];
 
-    if (flags[0]) eccen = coeffs[5];
-    else eccen = 0.0;
+    pflag = flags[0];
+    eccen = coeffs[5];
   }
 
   cll(p,norm);
@@ -468,9 +461,6 @@ void SurfCollideCLL::flags_and_coeffs(int *flags, double *coeffs)
   coeffs[3] = acc_rot;
   coeffs[4] = acc_vib;
 
-  flags[0] = 0;
-  if (eccen != 0.0) {
-    flags[0] = 1;
-    coeffs[5] = eccen;
-  }
+  flags[0] = pflag;
+  coeffs[5] = eccen;
 }

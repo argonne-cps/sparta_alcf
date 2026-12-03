@@ -52,6 +52,8 @@ enum{IGNORE,END,EXTRA};
 #define INVOKED_PER_PARTICLE 8
 #define INVOKED_PER_GRID 16
 
+#define BIG 1.0e20
+
 /* ---------------------------------------------------------------------- */
 
 FixAveHistoKokkos::FixAveHistoKokkos(SPARTA *spa, int narg, char **arg) :
@@ -65,7 +67,14 @@ FixAveHistoKokkos::FixAveHistoKokkos(SPARTA *spa, int narg, char **arg) :
   k_stats.resize(4);
   d_stats = k_stats.view_device();
 
-  memory->destroy(bin);
+  // FixAveHisto allocates bin with new double[] (fix_ave_histo.cpp:417) and
+  //   releases it with delete[] (:482).  memory->destroy() routes to sfree()
+  //   and so free()s a new[] allocation -- undefined behaviour, which
+  //   AddressSanitizer reports as alloc-dealloc-mismatch.  The Kokkos build
+  //   replaces the array with a dual view, so release it the way the host
+  //   allocated it before grow_kokkos() takes over
+
+  delete [] bin;
   bin = NULL;
   memoryKK->grow_kokkos(k_bin, bin, nbins, "ave/histo:bin");
   d_bin = k_bin.view_device();
@@ -89,6 +98,14 @@ FixAveHistoKokkos::~FixAveHistoKokkos()
 
 void FixAveHistoKokkos::init()
 {
+  // re-resolve region, since region delete can free or move regions
+
+  if (regionflag) {
+    iregion = domain->find_region(idregion);
+    if (iregion == -1)
+      error->all(FLERR,"Fix ave/histo/kk region ID does not exist");
+  }
+
   // set current indices for all computes,fixes,variables
 
   for (int i = 0; i < nvalues; i++) {
@@ -97,6 +114,13 @@ void FixAveHistoKokkos::init()
       if (icompute < 0)
         error->all(FLERR,"Compute ID for fix ave/histo/kk does not exist");
       value2index[i] = icompute;
+
+      // per-grid inputs are read through KokkosBase device views;
+      //   some kokkos_flag computes (e.g. isurf/grid/kk) are not KokkosBase
+
+      if (kind == PERGRID &&
+          !dynamic_cast<KokkosBase*>(modify->compute[icompute]))
+        error->all(FLERR,"Fix ave/histo/kk does not (yet) support this compute");
 
     } else if (which[i] == FIX) {
       int ifix = modify->find_fix(ids[i]);
@@ -155,10 +179,13 @@ void FixAveHistoKokkos::end_of_step()
     for (int i = 0; i < nbins; i++) k_bin.view_host()(i) = 0.0;
     k_bin.modify_host();
     k_bin.sync_device();
+
+    minmax_type(minmax).init(minmax);
+    minmax.min_val = BIG;
+    minmax.max_val = -BIG;
   }
 
-  minmax_type::value_type minmax;
-  minmax_type reducer(minmax);
+  minmax_type reducer(mm_scratch);
 
   // accumulate results of computes,fixes,variables to local copy
   // compute/fix/variable may invoke computes so wrap with clear/add
@@ -192,14 +219,14 @@ void FixAveHistoKokkos::end_of_step()
             compute->compute_scalar();
             compute->invoked_flag |= INVOKED_SCALAR;
           }
-          bin_one(minmax, compute->scalar);
+          bin_scalar(reducer, compute->scalar);
         } else {
           error->all(FLERR,"Compute kind not compatible with fix ave/histo/kk");
           if (!(compute->invoked_flag & INVOKED_VECTOR)) {
             compute->compute_vector();
             compute->invoked_flag |= INVOKED_VECTOR;
           }
-          bin_one(minmax, compute->vector[j-1]);
+          bin_scalar(reducer, compute->vector[j-1]);
         }
       } else if (kind == GLOBAL && mode == VECTOR) {
           error->all(FLERR,"Compute kind not compatible with fix ave/histo/kk");
@@ -246,7 +273,8 @@ void FixAveHistoKokkos::end_of_step()
           compute->post_process_isurf_grid();
 
         if (j == 0 || compute->post_process_grid_flag)
-          bin_grid_cells(reducer, computeKKBase->d_vector_particle);
+          // per-grid computes fill d_vector_grid; d_vector_particle is unallocated
+          bin_grid_cells(reducer, computeKKBase->d_vector_grid);
         else if (computeKKBase->d_array_grid.data())
           // @stamoor: fix_ave_histo.cpp passes compute->array_grid[0][j-1],
           // @stamoor: so send subview of d_array_grid.
@@ -262,33 +290,37 @@ void FixAveHistoKokkos::end_of_step()
       if (!fix->kokkos_flag)
         error->all(FLERR,"Cannot (yet) use non-Kokkos fixes with fix ave/histo/kk");
       KokkosBase* fixKKBase = dynamic_cast<KokkosBase*>(fix);
+      // a fix keeps its per-grid output between invocations and grid migration
+      // can leave it current on the host alone, so ask for the device copy
+      if (fixKKBase) fixKKBase->sync_pergrid_device_kokkos();
 
       if (kind == GLOBAL && mode == SCALAR) {
         if (j == 0) {
-          bin_one(minmax, fix->compute_scalar());
+          bin_scalar(reducer, fix->compute_scalar());
         }
         else {
           error->all(FLERR,"Fix not compatible with fix ave/histo/kk");
-          bin_one(minmax, fix->compute_vector(j-1));
+          bin_scalar(reducer, fix->compute_vector(j-1));
         }
       } else if (kind == GLOBAL && mode == VECTOR) {
         error->all(FLERR,"Fix not compatible with fix ave/histo/kk");
         if (j == 0) {
           int n = fix->size_vector;
-          for (i = 0; i < n; i++) bin_one(minmax, fix->compute_vector(i));
+          for (int k = 0; k < n; k++) bin_scalar(reducer, fix->compute_vector(k));
         } else {
-          int n = fix->size_vector;
-          for (i = 0; i < n; i++) bin_one(minmax, fix->compute_array(i,j-1));
+          int n = fix->size_array_rows;
+          for (int k = 0; k < n; k++) bin_scalar(reducer, fix->compute_array(k,j-1));
         }
 
       } else if (kind == PERPARTICLE) {
         error->all(FLERR,"Fix not compatible with fix ave/histo/kk");
         if (j == 0) bin_particles(reducer, fix->vector_particle,1);
         else if (fix->array_particle)
-          bin_particles(reducer, fix->array_particle[j-1],fix->size_per_particle_cols);
+          bin_particles(reducer, &fix->array_particle[0][j-1],fix->size_per_particle_cols);
       } else if (kind == PERGRID) {
         if (j == 0) {
-          bin_grid_cells(reducer, fixKKBase->d_vector_particle);
+          // per-grid fixes fill d_vector_grid; d_vector_particle is unallocated
+          bin_grid_cells(reducer, fixKKBase->d_vector_grid);
         } else if (fixKKBase->d_array_grid.data()) {
           // @stamoor: fix_ave_histo.cpp passes fix->array_grid[j-1], which is
           // not the same as what happens above with the compute object, it is
@@ -303,7 +335,7 @@ void FixAveHistoKokkos::end_of_step()
 
     } else if (which[i] == VARIABLE) {
       if (kind == GLOBAL && mode == SCALAR) {
-        bin_one(minmax,input->variable->compute_equal(m));
+        bin_scalar(reducer,input->variable->compute_equal(m));
 
       } else if (which[i] == VARIABLE && kind == PERPARTICLE) {
         if (particle->maxlocal > maxvector) {
@@ -480,6 +512,7 @@ void FixAveHistoKokkos::bin_vector(
     minmax_type& reducer,
     int n, double *values, int stride)
 {
+  minmax_reset();
   using FixKokkosDetails::mirror_view_from_raw_host_array;
   this->stride = stride;
 
@@ -487,6 +520,7 @@ void FixAveHistoKokkos::bin_vector(
 
   auto policy = Kokkos::RangePolicy<TagFixAveHisto_BinVector,DeviceType>(0, n);
   Kokkos::parallel_reduce(policy, *this, reducer);
+  minmax_fold();
 }
 
 /* ----------------------------------------------------------------------
@@ -497,25 +531,27 @@ void FixAveHistoKokkos::bin_particles(
     minmax_type& reducer,
     int attribute, int index)
 {
+  minmax_reset();
   using Kokkos::RangePolicy;
 
   this->index = index;
   int n = particle->nlocal;
   int nmax = particle->maxlocal;
 
-  Region *region;
-  if (regionflag) region = domain->regions[iregion];
+  if (regionflag) {
+    Region *region = domain->regions[iregion];
 
-  if (!region->kokkos_flag)
-    error->all(FLERR,"KOKKOS package does not (yet) support chosen region style");
+    if (!region->kokkos_flag)
+      error->all(FLERR,"KOKKOS package does not (yet) support chosen region style");
 
-  KokkosBase* regionKKBase = dynamic_cast<KokkosBase*>(region);
+    KokkosBase* regionKKBase = dynamic_cast<KokkosBase*>(region);
 
-  if (k_match.extent(0) > nmax)
-    MemKK::realloc_kokkos(k_match,"fix_ave_histo_weight:match",nmax);
+    if (k_match.extent(0) < nmax)
+      MemKK::realloc_kokkos(k_match,"fix_ave_histo_weight:match",nmax);
 
-  regionKKBase->match_all_kokkos(k_match);
-  d_match = k_match.view_device();
+    regionKKBase->match_all_kokkos(k_match);
+    d_match = k_match.view_device();
+  }
 
   if (attribute == X) {
 
@@ -549,6 +585,7 @@ void FixAveHistoKokkos::bin_particles(
       Kokkos::parallel_reduce(policy, *this, reducer);
     }
   }
+  minmax_fold();
 }
 
 /* ----------------------------------------------------------------------
@@ -558,6 +595,7 @@ void FixAveHistoKokkos::bin_particles(
     minmax_type& reducer,
     double *values, int stride)
 {
+  minmax_reset();
   using Kokkos::RangePolicy;
   using FixKokkosDetails::mirror_view_from_raw_host_array;
 
@@ -567,19 +605,20 @@ void FixAveHistoKokkos::bin_particles(
 
   d_values = mirror_view_from_raw_host_array<double,DeviceType>(values, n, stride);
 
-  Region *region;
-  if (regionflag) region = domain->regions[iregion];
+  if (regionflag) {
+    Region *region = domain->regions[iregion];
 
-  if (!region->kokkos_flag)
-    error->all(FLERR,"KOKKOS package does not (yet) support chosen region style");
+    if (!region->kokkos_flag)
+      error->all(FLERR,"KOKKOS package does not (yet) support chosen region style");
 
-  KokkosBase* regionKKBase = dynamic_cast<KokkosBase*>(region);
+    KokkosBase* regionKKBase = dynamic_cast<KokkosBase*>(region);
 
-  if (k_match.extent(0) < nmax)
-    MemKK::realloc_kokkos(k_match,"fix_ave_histo_weight:match",nmax);
+    if (k_match.extent(0) < nmax)
+      MemKK::realloc_kokkos(k_match,"fix_ave_histo_weight:match",nmax);
 
-  regionKKBase->match_all_kokkos(k_match);
-  d_match = k_match.view_device();
+    regionKKBase->match_all_kokkos(k_match);
+    d_match = k_match.view_device();
+  }
 
   if (regionflag && mixflag) {
     auto policy = RangePolicy<TagFixAveHisto_BinParticles1,DeviceType>(0, n);
@@ -594,6 +633,21 @@ void FixAveHistoKokkos::bin_particles(
     auto policy = RangePolicy<TagFixAveHisto_BinParticles4,DeviceType>(0, n);
     Kokkos::parallel_reduce(policy, *this, reducer);
   }
+  minmax_fold();
+}
+
+/* ----------------------------------------------------------------------
+   bin a single global value
+   d_bin/d_stats are device views, so bin on the device with a
+   single-iteration kernel instead of calling bin_one() on the host
+------------------------------------------------------------------------- */
+void FixAveHistoKokkos::bin_scalar(minmax_type& reducer, double value)
+{
+  minmax_reset();
+  scalar_value = value;
+  auto policy = Kokkos::RangePolicy<TagFixAveHisto_BinScalar,DeviceType>(0, 1);
+  Kokkos::parallel_reduce(policy, *this, reducer);
+  minmax_fold();
 }
 
 /* ----------------------------------------------------------------------
@@ -603,6 +657,7 @@ void FixAveHistoKokkos::bin_grid_cells(
     minmax_type& reducer,
     DAT::t_float_1d_strided d_vec)
 {
+  minmax_reset();
   using Kokkos::RangePolicy;
   using FixKokkosDetails::mirror_view_from_raw_host_array;
 
@@ -612,12 +667,14 @@ void FixAveHistoKokkos::bin_grid_cells(
   if (groupflag) {
     GridKokkos* grid_kk = (GridKokkos*) grid;
     grid_kk->sync(Device, CINFO_MASK);
+    d_cinfo = grid_kk->k_cinfo.view_device();
     auto policy = RangePolicy<TagFixAveHisto_BinGridCells1,DeviceType>(0, n);
     Kokkos::parallel_reduce(policy, *this, reducer);
   } else {
     auto policy = RangePolicy<TagFixAveHisto_BinGridCells2,DeviceType>(0, n);
     Kokkos::parallel_reduce(policy, *this, reducer);
   }
+  minmax_fold();
 }
 
 
@@ -647,6 +704,15 @@ FixAveHistoKokkos::operator()(TagFixAveHisto_BinVector, const int i,
                               minmax_type::value_type& lminmax) const
 {
   bin_one(lminmax, d_values(i));
+}
+
+/* ------------------------------------------------------------------------- */
+KOKKOS_INLINE_FUNCTION
+void
+FixAveHistoKokkos::operator()(TagFixAveHisto_BinScalar, const int,
+                              minmax_type::value_type& lminmax) const
+{
+  bin_one(lminmax, scalar_value);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -699,7 +765,7 @@ void
 FixAveHistoKokkos::operator()(TagFixAveHisto_BinGridCells1, const int i,
                               minmax_type::value_type& lminmax) const
 {
-  if (grid_kk->k_cinfo.view_device()[i].mask & groupbit) {
+  if (d_cinfo[i].mask & groupbit) {
     bin_one(lminmax, d_values(i));
   }
 }

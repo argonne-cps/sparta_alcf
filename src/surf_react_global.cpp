@@ -36,6 +36,8 @@ SurfReactGlobal::SurfReactGlobal(SPARTA *sparta, int narg, char **arg) :
   prob_destroy = input->numeric(FLERR,arg[2]);
   prob_create = input->numeric(FLERR,arg[3]);
 
+  if (prob_destroy < 0.0 || prob_create < 0.0)
+    error->all(FLERR,"Illegal surf_react global command");
   if (prob_destroy + prob_create > 1.0 + SMALL)
     error->all(FLERR,"Illegal surf_react global command");
 
@@ -44,10 +46,10 @@ SurfReactGlobal::SurfReactGlobal(SPARTA *sparta, int narg, char **arg) :
   nsingle = ntotal = 0;
 
   nlist = 2;
-  tally_single = new int[nlist];
-  tally_total = new int[nlist];
-  tally_single_all = new int[nlist];
-  tally_total_all = new int[nlist];
+  tally_single = new bigint[nlist];
+  tally_total = new bigint[nlist];
+  tally_single_all = new bigint[nlist];
+  tally_total_all = new bigint[nlist];
 
   size_vector = 2 + 2*nlist;
 

@@ -75,7 +75,7 @@ void Surf::collate_vector_reduce(int nrow, surfint *tally2surf,
   // zero all values and add in values I accumulated
 
   bigint bbytes = (bigint) nglobal * sizeof(double);
-  memset(one,0,bbytes);
+  if (bbytes) memset(one,0,bbytes);
 
   j = 0;
   for (i = 0; i < nrow; i++) {
@@ -168,7 +168,7 @@ int Surf::rendezvous_vector(int n, char *inbuf, int &flag, int *&proclist,
   // zero my owned surf values
 
   bigint bbytes = (bigint) nown * sizeof(double);
-  memset(out,0,bbytes);
+  if (bbytes) memset(out,0,bbytes);
 
   // accumulate per-surf values from different procs to my owned surfs
 
@@ -237,7 +237,7 @@ void Surf::collate_array_reduce(int nrow, int ncol, surfint *tally2surf,
   // zero all values and set values I accumulated
 
   bigint bbytes = (bigint) nglobal * ncol * sizeof(double);
-  memset(&one[0][0],0,bbytes);
+  if (bbytes) memset(&one[0][0],0,bbytes);
 
   for (i = 0; i < nrow; i++) {
     m = (int) tally2surf[i] - 1;
@@ -268,14 +268,15 @@ void Surf::collate_array_reduce(int nrow, int ncol, surfint *tally2surf,
 void Surf::collate_array_rendezvous(int nrow, int ncol, surfint *tally2surf,
                                     double **in, double **out)
 {
-  int j,m;
+  int j;
+  bigint m;
 
   // allocate memory for rvous input
 
   int *proclist;
   memory->create(proclist,nrow,"surf:proclist");
   double *in_rvous = (double *)
-    memory->smalloc(nrow*(ncol+1)*sizeof(double*),"surf:in_rvous");
+    memory->smalloc((bigint) nrow*(ncol+1)*sizeof(double),"surf:in_rvous");
 
   // create rvous inputs
   // proclist = owner of each surf
@@ -322,7 +323,8 @@ int Surf::rendezvous_array(int n, char *inbuf,
                            int &flag, int *&proclist, char *&outbuf,
                            void *ptr)
 {
-  int j,k,m;
+  int j;
+  bigint k,m;
 
   Surf *sptr = (Surf *) ptr;
   int nown = sptr->nown;
@@ -333,7 +335,7 @@ int Surf::rendezvous_array(int n, char *inbuf,
   // zero my owned surf values
 
   bigint bbytes = (bigint) nown * ncol * sizeof(double);
-  memset(out,0,bbytes);
+  if (bbytes) memset(out,0,bbytes);
 
   // accumulate per-surf values from different procs to my owned surfs
 

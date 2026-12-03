@@ -165,13 +165,13 @@ void GridKokkos::allocate_custom(int index)
     if (esize[index] == 0) {
       int *ivector = eivec[ewhich[index]];
       auto k_ivector = k_eivec.view_host()[ewhich[index]].k_view;
-      memoryKK->grow_kokkos(k_ivector,ivector,n,"surf:ivector");
+      memoryKK->grow_kokkos(k_ivector,ivector,n,"grid:ivector");
       k_eivec.view_host()[ewhich[index]].k_view = k_ivector;
       eivec[ewhich[index]] = ivector;
     } else {
       int **iarray = eiarray[ewhich[index]];
       auto k_iarray = k_eiarray.view_host()[ewhich[index]].k_view;
-      memoryKK->grow_kokkos(k_iarray,iarray,n,esize[index],"surf:iarray");
+      memoryKK->grow_kokkos(k_iarray,iarray,n,esize[index],"grid:iarray");
       k_eiarray.view_host()[ewhich[index]].k_view = k_iarray;
       eiarray[ewhich[index]] = iarray;
     }
@@ -180,13 +180,13 @@ void GridKokkos::allocate_custom(int index)
     if (esize[index] == 0) {
       double *dvector = edvec[ewhich[index]];
       auto k_dvector = k_edvec.view_host()[ewhich[index]].k_view;
-      memoryKK->grow_kokkos(k_dvector,dvector,n,"surf:dvector");
+      memoryKK->grow_kokkos(k_dvector,dvector,n,"grid:dvector");
       k_edvec.view_host()[ewhich[index]].k_view = k_dvector;
       edvec[ewhich[index]] = dvector;
     } else {
       double **darray = edarray[ewhich[index]];
       auto k_darray = k_edarray.view_host()[ewhich[index]].k_view;
-      memoryKK->grow_kokkos(k_darray,darray,n,esize[index],"surf:darray");
+      memoryKK->grow_kokkos(k_darray,darray,n,esize[index],"grid:darray");
       k_edarray.view_host()[ewhich[index]].k_view = k_darray;
       edarray[ewhich[index]] = darray;
     }
@@ -212,11 +212,17 @@ void GridKokkos::reallocate_custom(int /*nold*/, int nnew)
 {
   // modifies the inner part of eivec,eiarray,edvec,edarray on host, and the outer view on device
 
-  if (sparta->kokkos->prewrap) {
-    sync(Host,CUSTOM_MASK);
-    modify(Host,CUSTOM_MASK);
-  } else
-    sync(Device,CUSTOM_MASK);
+  // resize on the host, as SurfKokkos::reallocate_custom() does: claim the
+  //   host first (after taking any copy it is owed) so DualView::resize()
+  //   keeps the host contents.  Resizing on the device instead left the host
+  //   half a freshly allocated mirror -- zeros, or garbage on a GPU -- behind
+  //   a device claim, while the host pointers handed out below are read and
+  //   written by host code (Grid::add_child_cell during refine, read_restart),
+  //   and the auto_sync refresh in sync() then copied the device over those
+  //   writes.  After the wrap, copy them back down so both halves are valid
+
+  sync(Host,CUSTOM_MASK);
+  modify(Host,CUSTOM_MASK);
 
   for (int ic = 0; ic < ncustom; ic++) {
     if (ename[ic] == NULL) continue;
@@ -225,13 +231,13 @@ void GridKokkos::reallocate_custom(int /*nold*/, int nnew)
       if (esize[ic] == 0) {
         int *ivector = eivec[ewhich[ic]];
         auto k_ivector = k_eivec.view_host()[ewhich[ic]].k_view;
-        memoryKK->grow_kokkos(k_ivector,ivector,nnew,"surf:ivector");
+        memoryKK->grow_kokkos(k_ivector,ivector,nnew,"grid:ivector");
         k_eivec.view_host()[ewhich[ic]].k_view = k_ivector;
         eivec[ewhich[ic]] = ivector;
       } else {
         int **iarray = eiarray[ewhich[ic]];
         auto k_iarray = k_eiarray.view_host()[ewhich[ic]].k_view;
-        memoryKK->grow_kokkos(k_iarray,iarray,nnew,esize[ic],"surf:iarray");
+        memoryKK->grow_kokkos(k_iarray,iarray,nnew,esize[ic],"grid:iarray");
         k_eiarray.view_host()[ewhich[ic]].k_view = k_iarray;
         eiarray[ewhich[ic]] = iarray;
       }
@@ -240,13 +246,13 @@ void GridKokkos::reallocate_custom(int /*nold*/, int nnew)
       if (esize[ic] == 0) {
         double *dvector = edvec[ewhich[ic]];
         auto k_dvector = k_edvec.view_host()[ewhich[ic]].k_view;
-        memoryKK->grow_kokkos(k_dvector,dvector,nnew,"surf:dvector");
+        memoryKK->grow_kokkos(k_dvector,dvector,nnew,"grid:dvector");
         k_edvec.view_host()[ewhich[ic]].k_view = k_dvector;
         edvec[ewhich[ic]] = dvector;
       } else {
         double **darray = edarray[ewhich[ic]];
         auto k_darray = k_edarray.view_host()[ewhich[ic]].k_view;
-        memoryKK->grow_kokkos(k_darray,darray,nnew,esize[ic],"surf:darray");
+        memoryKK->grow_kokkos(k_darray,darray,nnew,esize[ic],"grid:darray");
         k_edarray.view_host()[ewhich[ic]].k_view = k_darray;
         edarray[ewhich[ic]] = darray;
       }
@@ -262,6 +268,8 @@ void GridKokkos::reallocate_custom(int /*nold*/, int nnew)
   k_eiarray.sync_device();
   k_edvec.sync_device();
   k_edarray.sync_device();
+
+  if (!sparta->kokkos->prewrap) sync(Device,CUSTOM_MASK);
 }
 
 /* ----------------------------------------------------------------------
@@ -275,6 +283,7 @@ void GridKokkos::remove_custom(int index)
 {
   // modifies the outer host view, deletes the inner dual view
 
+  if (index < 0 || index >= ncustom) return;
   if (!ename || !ename[index]) return;
 
   delete [] ename[index];
@@ -346,6 +355,17 @@ void GridKokkos::remove_custom(int index)
   k_eiarray.sync_device();
   k_edvec.sync_device();
   k_edarray.sync_device();
+
+  // ewhich,eicol,edcol were compacted above on the host, so sync here
+
+  k_ewhich.modify_host();
+  k_ewhich.sync_device();
+
+  k_eicol.modify_host();
+  k_eicol.sync_device();
+
+  k_edcol.modify_host();
+  k_edcol.sync_device();
 }
 
 /* ----------------------------------------------------------------------

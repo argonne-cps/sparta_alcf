@@ -99,12 +99,17 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
 
   if (nfield != 2) error->all(FLERR,"Illegal dump image command");
 
-  pcolor = ATTRIBUTE;
-  if (strcmp(arg[5],"type") == 0) pcolor = TYPE;
-  else if (strcmp(arg[5],"proc") == 0) pcolor = PROC;
+  // ioptional = 7 if color and diameter are the 2 unexpanded args 5,6
+  // else a single wildcard arg expanded into both (e.g. p_name[*]),
+  //   both are then attributes and arg[6] may not exist
 
+  pcolor = ATTRIBUTE;
   pdiam = ATTRIBUTE;
-  if (strcmp(arg[6],"type") == 0) pdiam = TYPE;
+  if (ioptional == 7) {
+    if (strcmp(arg[5],"type") == 0) pcolor = TYPE;
+    else if (strcmp(arg[5],"proc") == 0) pcolor = PROC;
+    if (strcmp(arg[6],"type") == 0) pdiam = TYPE;
+  }
 
   // create Image class with 6 colormaps
   // colormaps for particles, grid, surf, grid xyz planes
@@ -123,11 +128,19 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
   glinecolor = image->color2rgb("white");
   slinecolor = image->color2rgb("white");
 
+  // all drawn objects are fully opaque by default
+
+  boxtrans = subboxtrans = axestrans = 1.0;
+  gtrans = glinetrans = 1.0;
+  strans = slinetrans = 1.0;
+
   // set defaults for optional args
 
   particleflag = 1;
   gridflag = 0;
   gridxflag = gridyflag = gridzflag = 0;
+  gcolor = gxcolor = gycolor = gzcolor = NUMERIC;   // NUMERIC = not set
+  scolor = NUMERIC;
   grid_groupbit = 1;
   surfflag = 0;
   surf_groupbit = 1;
@@ -138,7 +151,6 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
   cxstr = cystr = czstr = NULL;
   upxstr = upystr = upzstr = NULL;
   zoomstr = NULL;
-  perspstr = NULL;
   boxflag = 1;
   boxdiam = 0.02;
   subboxflag = 0;
@@ -189,6 +201,7 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
           if (suffix[strlen(suffix)-1] != ']')
             error->all(FLERR,"Illegal fix ave/grid command");
           gridcol = atoi(ptr+1);
+          if (gridcol <= 0) error->all(FLERR,"Illegal dump image command");
           *ptr = '\0';
         } else gridcol = 0;
         n = strlen(suffix) + 1;
@@ -221,6 +234,7 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
           if (suffix[strlen(suffix)-1] != ']')
             error->all(FLERR,"Illegal fix ave/grid command");
           gridxcol = atoi(ptr+1);
+          if (gridxcol <= 0) error->all(FLERR,"Illegal dump image command");
           *ptr = '\0';
         } else gridxcol = 0;
         n = strlen(suffix) + 1;
@@ -253,6 +267,7 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
           if (suffix[strlen(suffix)-1] != ']')
             error->all(FLERR,"Illegal fix ave/grid command");
           gridycol = atoi(ptr+1);
+          if (gridycol <= 0) error->all(FLERR,"Illegal dump image command");
           *ptr = '\0';
         } else gridycol = 0;
         n = strlen(suffix) + 1;
@@ -285,6 +300,7 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
           if (suffix[strlen(suffix)-1] != ']')
             error->all(FLERR,"Illegal fix ave/grid command");
           gridzcol = atoi(ptr+1);
+          if (gridzcol <= 0) error->all(FLERR,"Illegal dump image command");
           *ptr = '\0';
         } else gridzcol = 0;
         n = strlen(suffix) + 1;
@@ -320,6 +336,7 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
           if (suffix[strlen(suffix)-1] != ']')
             error->all(FLERR,"Illegal fix ave/grid command");
           surfcol = atoi(ptr+1);
+          if (surfcol <= 0) error->all(FLERR,"Illegal dump image command");
           *ptr = '\0';
         } else surfcol = 0;
         n = strlen(suffix) + 1;
@@ -431,20 +448,6 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
       }
       iarg += 2;
 
-    } else if (strcmp(arg[iarg],"persp") == 0) {
-      error->all(FLERR,"Dump image persp option is not yet supported");
-      if (iarg+2 > narg) error->all(FLERR,"Illegal dump image command");
-      if (strstr(arg[iarg+1],"v_") == arg[iarg+1]) {
-        int n = strlen(&arg[iarg+1][2]) + 1;
-        perspstr = new char[n];
-        strcpy(perspstr,&arg[iarg+1][2]);
-      } else {
-        double persp = atof(arg[iarg+1]);
-        if (persp < 0.0) error->all(FLERR,"Illegal dump image command");
-        image->persp = persp;
-      }
-      iarg += 2;
-
     } else if (strcmp(arg[iarg],"box") == 0) {
       if (iarg+3 > narg) error->all(FLERR,"Illegal dump image command");
       if (strcmp(arg[iarg+1],"yes") == 0) boxflag = 1;
@@ -534,6 +537,61 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
       image->fsaa = aa;
       iarg += 2;
 
+    } else if (strcmp(arg[iarg],"depthcue") == 0) {
+      if (iarg+5 > narg) error->all(FLERR,"Illegal dump image command");
+      if (strcmp(arg[iarg+1],"yes") == 0) image->depthcue = 1;
+      else if (strcmp(arg[iarg+1],"no") == 0) image->depthcue = 0;
+      else error->all(FLERR,"Illegal dump image command");
+      double cfactor = atof(arg[iarg+2]);
+      if (cfactor < 0.0 || cfactor > 1.0)
+        error->all(FLERR,"Illegal dump image command");
+      image->depthcueint = cfactor;
+      if (strcmp(arg[iarg+3],"auto") == 0) {
+        image->depthcuecolor = NULL;
+      } else {
+        image->depthcuecolor = image->color2rgb(arg[iarg+3]);
+        if (image->depthcuecolor == NULL)
+          error->all(FLERR,"Invalid color in dump image command");
+      }
+      if (strcmp(arg[iarg+4],"auto") == 0) {
+        image->depthcuestartflag = 0;
+      } else {
+        image->depthcuestart = atof(arg[iarg+4]);
+        image->depthcuestartflag = 1;
+      }
+      iarg += 5;
+
+    } else if (strcmp(arg[iarg],"defocus") == 0) {
+      if (iarg+4 > narg) error->all(FLERR,"Illegal dump image command");
+      if (strcmp(arg[iarg+1],"yes") == 0) image->defocus = 1;
+      else if (strcmp(arg[iarg+1],"no") == 0) image->defocus = 0;
+      else error->all(FLERR,"Illegal dump image command");
+      double bfactor = atof(arg[iarg+2]);
+      if (bfactor < 0.0 || bfactor > 1.0)
+        error->all(FLERR,"Illegal dump image command");
+      image->defocusint = bfactor;
+      if (strcmp(arg[iarg+3],"auto") == 0) {
+        image->defocusstartflag = 0;
+      } else {
+        image->defocusstart = atof(arg[iarg+3]);
+        image->defocusstartflag = 1;
+      }
+      iarg += 4;
+
+    } else if (strcmp(arg[iarg],"outline") == 0) {
+      if (iarg+4 > narg) error->all(FLERR,"Illegal dump image command");
+      if (strcmp(arg[iarg+1],"yes") == 0) image->outline = 1;
+      else if (strcmp(arg[iarg+1],"no") == 0) image->outline = 0;
+      else error->all(FLERR,"Illegal dump image command");
+      int owidth = atoi(arg[iarg+2]);
+      if (owidth < 1 || owidth > 16)
+        error->all(FLERR,"Illegal dump image command");
+      image->outlinewidth = owidth;
+      image->outlinecolor = image->color2rgb(arg[iarg+3]);
+      if (image->outlinecolor == NULL)
+        error->all(FLERR,"Invalid color in dump image command");
+      iarg += 4;
+
     } else error->all(FLERR,"Illegal dump image command");
   }
 
@@ -548,19 +606,13 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
 
   // additional defaults for dump_modify options
 
-  int ntypes = particle->nspecies;
-  pcolortype = new double*[ntypes+1];
-  pdiamtype = new double[ntypes+1];
+  // per-species arrays, grown later by grow_types() if species are added
 
-  for (int i = 1; i <= ntypes; i++) {
-    pdiamtype[i] = 1.0;
-    if (i % 6 == 1) pcolortype[i] = image->color2rgb("red");
-    else if (i % 6 == 2) pcolortype[i] = image->color2rgb("green");
-    else if (i % 6 == 3) pcolortype[i] = image->color2rgb("blue");
-    else if (i % 6 == 4) pcolortype[i] = image->color2rgb("yellow");
-    else if (i % 6 == 5) pcolortype[i] = image->color2rgb("aqua");
-    else if (i % 6 == 0) pcolortype[i] = image->color2rgb("purple");
-  }
+  pcolortype = NULL;
+  pdiamtype = NULL;
+  ptranstype = NULL;
+  ntypes_alloc = 0;
+  grow_types();
 
   if (me % 6 == 0) pcolorproc = image->color2rgb("red");
   else if (me % 6 == 1) pcolorproc = image->color2rgb("green");
@@ -587,7 +639,7 @@ DumpImage::DumpImage(SPARTA *sparta, int narg, char **arg) :
 
   viewflag = STATIC;
   if (thetastr || phistr || cflag == DYNAMIC ||
-      upxstr || upystr || upzstr || zoomstr || perspstr) viewflag = DYNAMIC;
+      upxstr || upystr || upzstr || zoomstr) viewflag = DYNAMIC;
 
   if (cflag == STATIC) box_center();
   if (viewflag == STATIC) view_params();
@@ -607,6 +659,58 @@ DumpImage::~DumpImage()
 
   delete [] pcolortype;
   delete [] pdiamtype;
+  delete [] ptranstype;
+}
+
+/* ----------------------------------------------------------------------
+   (re)allocate per-species color/diameter/opacity arrays
+   if more species exist than when last allocated
+   keep existing settings, assign defaults to new species
+   index 0 is the fallback used by create_image() when the species of a
+   particle is not available in the dump buffer, see the ptrans keyword
+------------------------------------------------------------------------- */
+
+void DumpImage::grow_types()
+{
+  int ntypes = particle->nspecies;
+  if (pcolortype && ntypes <= ntypes_alloc) return;
+
+  double **newcolor = new double*[ntypes+1];
+  double *newdiam = new double[ntypes+1];
+  double *newtrans = new double[ntypes+1];
+
+  int nold = 0;
+  if (pcolortype) {
+    nold = ntypes_alloc;
+    for (int i = 0; i <= nold; i++) {
+      newcolor[i] = pcolortype[i];
+      newdiam[i] = pdiamtype[i];
+      newtrans[i] = ptranstype[i];
+    }
+  } else {
+    newcolor[0] = image->color2rgb("red");
+    newdiam[0] = 1.0;
+    newtrans[0] = 1.0;
+  }
+
+  for (int i = nold+1; i <= ntypes; i++) {
+    newdiam[i] = 1.0;
+    newtrans[i] = 1.0;
+    if (i % 6 == 1) newcolor[i] = image->color2rgb("red");
+    else if (i % 6 == 2) newcolor[i] = image->color2rgb("green");
+    else if (i % 6 == 3) newcolor[i] = image->color2rgb("blue");
+    else if (i % 6 == 4) newcolor[i] = image->color2rgb("yellow");
+    else if (i % 6 == 5) newcolor[i] = image->color2rgb("aqua");
+    else if (i % 6 == 0) newcolor[i] = image->color2rgb("purple");
+  }
+
+  delete [] pcolortype;
+  delete [] pdiamtype;
+  delete [] ptranstype;
+  pcolortype = newcolor;
+  pdiamtype = newdiam;
+  ptranstype = newtrans;
+  ntypes_alloc = ntypes;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -617,6 +721,10 @@ void DumpImage::init_style()
     error->all(FLERR,"Dump image requires one snapshot per file");
 
   DumpParticle::init_style();
+
+  // species may have been added since this dump was created
+
+  grow_types();
 
   // check variables
 
@@ -683,13 +791,6 @@ void DumpImage::init_style()
     if (!input->variable->equal_style(zoomvar))
       error->all(FLERR,"Variable for dump image zoom is invalid style");
   }
-  if (perspstr) {
-    perspvar = input->variable->find(perspstr);
-    if (perspvar < 0)
-      error->all(FLERR,"Variable name for dump image persp does not exist");
-    if (!input->variable->equal_style(perspvar))
-      error->all(FLERR,"Variable for dump image persp is invalid style");
-  }
 
   // setup grid/surf references to computes, fixes, variables
   // NOTE: need to add lookup for variables
@@ -719,7 +820,8 @@ void DumpImage::init_style()
         error->all(FLERR,"Dump image fix does not have requested column");
       if (nevery % fix->per_grid_freq)
         error->all(FLERR,"Dump image and fix not computed at compatible times");
-    }
+    } else if (gridwhich == VARIABLE)
+      error->all(FLERR,"Dump image does not yet support variables for coloring");
   }
 
   if (gridxflag && gxcolor == ATTRIBUTE) {
@@ -747,7 +849,8 @@ void DumpImage::init_style()
         error->all(FLERR,"Dump image fix does not have requested column");
       if (nevery % fix->per_grid_freq)
         error->all(FLERR,"Dump image and fix not computed at compatible times");
-    }
+    } else if (gridxwhich == VARIABLE)
+      error->all(FLERR,"Dump image does not yet support variables for coloring");
   }
 
   if (gridyflag && gycolor == ATTRIBUTE) {
@@ -775,7 +878,8 @@ void DumpImage::init_style()
         error->all(FLERR,"Dump image fix does not have requested column");
       if (nevery % fix->per_grid_freq)
         error->all(FLERR,"Dump image and fix not computed at compatible times");
-    }
+    } else if (gridywhich == VARIABLE)
+      error->all(FLERR,"Dump image does not yet support variables for coloring");
   }
 
   if (gridzflag && gzcolor == ATTRIBUTE) {
@@ -803,7 +907,8 @@ void DumpImage::init_style()
         error->all(FLERR,"Dump image fix does not have requested column");
       if (nevery % fix->per_grid_freq)
         error->all(FLERR,"Dump image and fix not computed at compatible times");
-    }
+    } else if (gridzwhich == VARIABLE)
+      error->all(FLERR,"Dump image does not yet support variables for coloring");
   }
 
   if (surfflag && scolor == ATTRIBUTE) {
@@ -831,7 +936,8 @@ void DumpImage::init_style()
         error->all(FLERR,"Dump image fix does not have requested column");
       if (nevery % fix->per_surf_freq)
         error->all(FLERR,"Dump image and fix not computed at compatible times");
-    }
+    } else if (surfwhich == VARIABLE)
+      error->all(FLERR,"Dump image does not yet support variables for coloring");
   }
 }
 
@@ -1060,9 +1166,9 @@ void DumpImage::write()
 
     if (surfwhich == COMPUTE) {
       c = modify->compute[surfindex];
-      if (!(c->invoked_flag & INVOKED_PER_GRID)) {
-        c->compute_per_grid();
-        c->invoked_flag |= INVOKED_PER_GRID;
+      if (!(c->invoked_flag & INVOKED_PER_SURF)) {
+        c->compute_per_surf();
+        c->invoked_flag |= INVOKED_PER_SURF;
       }
       c->post_process_surf();
     } else if (surfwhich == FIX) {
@@ -1185,12 +1291,10 @@ void DumpImage::view_params()
   if (upystr) image->up[1] = input->variable->compute_equal(upyvar);
   if (upzstr) image->up[2] = input->variable->compute_equal(upzvar);
 
-  // zoom and perspective
+  // zoom
 
   if (zoomstr) image->zoom = input->variable->compute_equal(zoomvar);
   if (image->zoom <= 0.0) error->all(FLERR,"Invalid dump image zoom value");
-  if (perspstr) image->persp = input->variable->compute_equal(perspvar);
-  if (image->persp < 0.0) error->all(FLERR,"Invalid dump image persp value");
 
   // current simulation box bounds
 
@@ -1223,6 +1327,11 @@ void DumpImage::create_image()
     for (i = 0; i < nchoose; i++) {
       j = clist[i];
 
+      // the species of a particle is only in the dump buffer when the color
+      // or diameter setting is TYPE; index 0 is the fallback otherwise
+
+      itype = 0;
+
       if (pcolor == TYPE) {
         itype = ubuf(buf[m]).i;
         color = pcolortype[itype];
@@ -1241,7 +1350,7 @@ void DumpImage::create_image()
         diameter = buf[m+1];
       }
 
-      image->draw_sphere(particles[j].x,color,diameter);
+      image->draw_sphere(particles[j].x,color,diameter,ptranstype[itype]);
       m += size_one;
     }
   }
@@ -1314,7 +1423,7 @@ void DumpImage::create_image()
 
       if (region && !region->match(x)) continue;
 
-      image->draw_brick(x,color,diam);
+      image->draw_brick(x,color,diam,gtrans);
     }
   }
 
@@ -1421,7 +1530,7 @@ void DumpImage::create_image()
           x[0] = gridxcoord;
           x[1] = 0.5*(lo[1]+hi[1]);
           x[2] = 0.5*(lo[2]+hi[2]);
-          if (!region || region->match(x)) image->draw_brick(x,color,diam);
+          if (!region || region->match(x)) image->draw_brick(x,color,diam,gtrans);
         }
       }
 
@@ -1445,7 +1554,7 @@ void DumpImage::create_image()
           x[0] = 0.5*(lo[0]+hi[0]);
           x[1] = gridycoord;
           x[2] = 0.5*(lo[2]+hi[2]);
-          if (!region || region->match(x)) image->draw_brick(x,color,diam);
+          if (!region || region->match(x)) image->draw_brick(x,color,diam,gtrans);
         }
       }
 
@@ -1469,7 +1578,7 @@ void DumpImage::create_image()
           x[0] = 0.5*(lo[0]+hi[0]);
           x[1] = 0.5*(lo[1]+hi[1]);
           x[2] = gridzcoord;
-          if (!region || region->match(x)) image->draw_brick(x,color,diam);
+          if (!region || region->match(x)) image->draw_brick(x,color,diam,gtrans);
         }
       }
     }
@@ -1514,7 +1623,7 @@ void DumpImage::create_image()
             box[1][0] = gridxcoord; box[1][1] = hi[1]; box[1][2] = lo[2];
             box[2][0] = gridxcoord; box[2][1] = lo[1]; box[2][2] = hi[2];
             box[3][0] = gridxcoord; box[3][1] = hi[1]; box[3][2] = hi[2];
-            image->draw_box2d(box,glinecolor,diameter);
+            image->draw_box2d(box,glinecolor,diameter,glinetrans);
           }
         }
       }
@@ -1528,7 +1637,7 @@ void DumpImage::create_image()
             box[1][0] = hi[0]; box[1][1] = gridycoord; box[1][2] = lo[2];
             box[2][0] = lo[0]; box[2][1] = gridycoord; box[2][2] = hi[2];
             box[3][0] = hi[0]; box[3][1] = gridycoord; box[3][2] = hi[2];
-            image->draw_box2d(box,glinecolor,diameter);
+            image->draw_box2d(box,glinecolor,diameter,glinetrans);
           }
         }
       }
@@ -1542,7 +1651,7 @@ void DumpImage::create_image()
             box[1][0] = hi[0]; box[1][1] = lo[1]; box[1][2] = gridzcoord;
             box[2][0] = lo[0]; box[2][1] = hi[1]; box[2][2] = gridzcoord;
             box[3][0] = hi[0]; box[3][1] = hi[1]; box[3][2] = gridzcoord;
-            image->draw_box2d(box,glinecolor,diameter);
+            image->draw_box2d(box,glinecolor,diameter,glinetrans);
           }
         }
       }
@@ -1591,7 +1700,7 @@ void DumpImage::create_image()
       box[6][0] = lo[0]; box[6][1] = hi[1]; box[6][2] = hi[2];
       box[7][0] = hi[0]; box[7][1] = hi[1]; box[7][2] = hi[2];
 
-      image->draw_box(box,glinecolor,diameter);
+      image->draw_box(box,glinecolor,diameter,glinetrans);
     }
   }
 
@@ -1607,9 +1716,9 @@ void DumpImage::create_image()
 
     if (scolor == ATTRIBUTE && surfwhich == COMPUTE) {
       c = modify->compute[surfindex];
-      if (!(c->invoked_flag & INVOKED_PER_GRID)) {
-        c->compute_per_grid();
-        c->invoked_flag |= INVOKED_PER_GRID;
+      if (!(c->invoked_flag & INVOKED_PER_SURF)) {
+        c->compute_per_surf();
+        c->invoked_flag |= INVOKED_PER_SURF;
       }
       c->post_process_surf();
     } else if (scolor == ATTRIBUTE && surfwhich == FIX) {
@@ -1665,10 +1774,10 @@ void DumpImage::create_image()
 
       if (dim == 2) {
         if (!(lines[m].mask & surf_groupbit)) continue;
-        image->draw_line(lines[m].p1,lines[m].p2,color,diameter);
+        image->draw_line(lines[m].p1,lines[m].p2,color,diameter,strans);
       } else {
         if (!(tris[m].mask & surf_groupbit)) continue;
-        image->draw_triangle(tris[m].p1,tris[m].p2,tris[m].p3,color);
+        image->draw_triangle(tris[m].p1,tris[m].p2,tris[m].p3,color,strans);
       }
     }
   }
@@ -1711,16 +1820,16 @@ void DumpImage::create_image()
         if (strided) m = me + isurf*nprocs;
         else m = isurf;
         if (!(lines[m].mask & surf_groupbit)) continue;
-        image->draw_line(lines[m].p1,lines[m].p2,slinecolor,diameter);
+        image->draw_line(lines[m].p1,lines[m].p2,slinecolor,diameter,slinetrans);
       }
     } else {
       for (int isurf = 0; isurf < nsurf; isurf++) {
         if (strided) m = me + isurf*nprocs;
         else m = isurf;
         if (!(tris[m].mask & surf_groupbit)) continue;
-        image->draw_line(tris[m].p1,tris[m].p2,slinecolor,diameter);
-        image->draw_line(tris[m].p2,tris[m].p3,slinecolor,diameter);
-        image->draw_line(tris[m].p3,tris[m].p1,slinecolor,diameter);
+        image->draw_line(tris[m].p1,tris[m].p2,slinecolor,diameter,slinetrans);
+        image->draw_line(tris[m].p2,tris[m].p3,slinecolor,diameter,slinetrans);
+        image->draw_line(tris[m].p3,tris[m].p1,slinecolor,diameter,slinetrans);
       }
     }
   }
@@ -1742,7 +1851,7 @@ void DumpImage::create_image()
     box[6][0] = boxxlo; box[6][1] = boxyhi; box[6][2] = boxzhi;
     box[7][0] = boxxhi; box[7][1] = boxyhi; box[7][2] = boxzhi;
 
-    image->draw_box(box,boxcolor,diameter);
+    image->draw_box(box,boxcolor,diameter,boxtrans);
   }
 
   // render XYZ axes in red/green/blue
@@ -1777,7 +1886,7 @@ void DumpImage::create_image()
     axes[3][1] = axes[0][1] + axeslen*(axes[3][1]-axes[0][1]);
     axes[3][2] = axes[0][2] + axeslen*(axes[3][2]-axes[0][2]);
 
-    image->draw_axes(axes,diameter);
+    image->draw_axes(axes,diameter,axestrans);
   }
 
   // render each proc's RCB sub-box
@@ -1798,7 +1907,7 @@ void DumpImage::create_image()
       box[1][0] = rcbhi[0]; box[1][1] = rcblo[1]; box[1][2] = boxzhi;
       box[2][0] = rcblo[0]; box[2][1] = rcbhi[1]; box[2][2] = boxzhi;
       box[3][0] = rcbhi[0]; box[3][1] = rcbhi[1]; box[3][2] = boxzhi;
-      image->draw_box2d(box,subboxcolor,diameter);
+      image->draw_box2d(box,subboxcolor,diameter,subboxtrans);
     } else {
       double box[8][3];
       box[0][0] = rcblo[0]; box[0][1] = rcblo[1]; box[0][2] = rcblo[2];
@@ -1809,7 +1918,7 @@ void DumpImage::create_image()
       box[5][0] = rcbhi[0]; box[5][1] = rcblo[1]; box[5][2] = rcbhi[2];
       box[6][0] = rcblo[0]; box[6][1] = rcbhi[1]; box[6][2] = rcbhi[2];
       box[7][0] = rcbhi[0]; box[7][1] = rcbhi[1]; box[7][2] = rcbhi[2];
-      image->draw_box(box,subboxcolor,diameter);
+      image->draw_box(box,subboxcolor,diameter,subboxtrans);
     }
   }
 }
@@ -1820,6 +1929,10 @@ int DumpImage::modify_param(int narg, char **arg)
 {
   int n = DumpParticle::modify_param(narg,arg);
   if (n) return n;
+
+  // species may have been added since this dump was created
+
+  grow_types();
 
   if (strcmp(arg[0],"backcolor") == 0) {
     if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
@@ -1858,11 +1971,35 @@ int DumpImage::modify_param(int narg, char **arg)
     return 2;
   }
 
+  if (strcmp(arg[0],"axestrans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    axestrans = atof(arg[1]);
+    if (axestrans < 0.0 || axestrans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    return 2;
+  }
+
+  if (strcmp(arg[0],"boxtrans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    boxtrans = atof(arg[1]);
+    if (boxtrans < 0.0 || boxtrans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    return 2;
+  }
+
   if (strcmp(arg[0],"subboxcolor") == 0) {
     if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
     subboxcolor = image->color2rgb(arg[1]);
     if (subboxcolor == NULL)
       error->all(FLERR,"Invalid color in dump_modify command");
+    return 2;
+  }
+
+  if (strcmp(arg[0],"subboxtrans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    subboxtrans = atof(arg[1]);
+    if (subboxtrans < 0.0 || subboxtrans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
     return 2;
   }
 
@@ -1887,6 +2024,68 @@ int DumpImage::modify_param(int narg, char **arg)
     image->backLightColor[0] = image->backLightColor[1] =
       image->backLightColor[2] = back;
     return 5;
+  }
+
+  if (strcmp(arg[0],"gamma") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    double gvalue = atof(arg[1]);
+    if (gvalue < 0.1 || gvalue > 10.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    image->gamma = gvalue;
+    return 2;
+  }
+
+  if (strcmp(arg[0],"ssaosamples") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    int nsamples = atoi(arg[1]);
+    if (nsamples < 4 || nsamples > 64)
+      error->all(FLERR,"Illegal dump_modify command");
+    image->ssaosamples = nsamples;
+    return 2;
+  }
+
+  if (strcmp(arg[0],"specular") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    if (strcmp(arg[1],"none") == 0) {
+      image->nospecular = 1;
+      image->specularIntensity = 0.0;
+      return 2;
+    }
+    if (strcmp(arg[1],"wide") == 0) image->specularHardness = 10.0;
+    else if (strcmp(arg[1],"narrow") == 0) image->specularHardness = 50.0;
+    else if (strcmp(arg[1],"tight") == 0) image->specularHardness = 250.0;
+    else error->all(FLERR,"Illegal dump_modify command");
+    image->specularflag = 1;
+    image->nospecular = 0;
+    image->specularIntensity = image->shiny;
+    return 2;
+  }
+
+  if (strcmp(arg[0],"metal") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    double mvalue = atof(arg[1]);
+    if (mvalue < 0.0 || mvalue > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    image->metallic = mvalue;
+    return 2;
+  }
+
+  if (strcmp(arg[0],"metalfinish") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    if (strcmp(arg[1],"satin") == 0) {
+      image->finishMirror = 0;
+      image->finishBand = 0.6;
+      image->finishWidth = 2.0;
+    } else if (strcmp(arg[1],"polished") == 0) {
+      image->finishMirror = 0;
+      image->finishBand = 0.6;
+      image->finishWidth = 4.0;
+    } else if (strcmp(arg[1],"mirror") == 0) {
+      image->finishMirror = 1;
+      image->finishBand = 0.4;
+      image->finishWidth = 3.0;
+    } else error->all(FLERR,"Illegal dump_modify command");
+    return 2;
   }
 
   if (strcmp(arg[0],"cmap") == 0) {
@@ -1924,7 +2123,9 @@ int DumpImage::modify_param(int narg, char **arg)
   if (strcmp(arg[0],"gcolor") == 0) {
     if (narg < 3) error->all(FLERR,"Illegal dump_modify command");
     int err,nlo,nhi;
-    if (gcolor == PROC) err = MathExtra::bounds(arg[1],nprocs,nlo,nhi);
+    int procflag = (gcolor == PROC || gxcolor == PROC ||
+                    gycolor == PROC || gzcolor == PROC);
+    if (procflag) err = MathExtra::bounds(arg[1],nprocs,nlo,nhi);
     else error->all(FLERR,"Illegal dump_modify command");
     if (err) error->all(FLERR,"Illegal dump_modify command");
 
@@ -1947,7 +2148,10 @@ int DumpImage::modify_param(int narg, char **arg)
     // for PROC case, assign Ith color to I-1 value in colorproc
     // this is so can use bounds() above from 1 to Nprocs inclusive
 
-    if (gcolor == PROC) {
+    if (procflag) {
+      for (int m = 0; m < ncount; m++)
+        if (image->color2rgb(ptrs[m]) == NULL)
+          error->all(FLERR,"Invalid color in dump_modify command");
       if (me+1 >= nlo && me+1 <= nhi) {
         int m = (me+1-nlo) % ncount;
         gcolorproc = image->color2rgb(ptrs[m]);
@@ -1965,6 +2169,22 @@ int DumpImage::modify_param(int narg, char **arg)
     glinecolor = image->color2rgb(arg[1]);
     if (glinecolor == NULL)
       error->all(FLERR,"Invalid color in dump_modify command");
+    return 2;
+  }
+
+  if (strcmp(arg[0],"glinetrans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    glinetrans = atof(arg[1]);
+    if (glinetrans < 0.0 || glinetrans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    return 2;
+  }
+
+  if (strcmp(arg[0],"gtrans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    gtrans = atof(arg[1]);
+    if (gtrans < 0.0 || gtrans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
     return 2;
   }
 
@@ -2014,6 +2234,9 @@ int DumpImage::modify_param(int narg, char **arg)
         m++;
       }
     } else if (pcolor == PROC) {
+      for (int m = 0; m < ncount; m++)
+        if (image->color2rgb(ptrs[m]) == NULL)
+          error->all(FLERR,"Invalid color in dump_modify command");
       if (me+1 >= nlo && me+1 <= nhi) {
         int m = (me+1-nlo) % ncount;
         pcolorproc = image->color2rgb(ptrs[m]);
@@ -2034,6 +2257,23 @@ int DumpImage::modify_param(int narg, char **arg)
     double diam = atof(arg[2]);
     if (diam <= 0.0) error->all(FLERR,"Illegal dump_modify command");
     for (int i = nlo; i <= nhi; i++) pdiamtype[i] = diam;
+    return 3;
+  }
+
+  if (strcmp(arg[0],"ptrans") == 0) {
+    if (narg < 3) error->all(FLERR,"Illegal dump_modify command");
+    int err,nlo,nhi;
+    err = MathExtra::bounds(arg[1],particle->nspecies,nlo,nhi);
+    if (err) error->all(FLERR,"Illegal dump_modify command");
+    double opacity = atof(arg[2]);
+    if (opacity < 0.0 || opacity > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    for (int i = nlo; i <= nhi; i++) ptranstype[i] = opacity;
+
+    // a full-range setting also sets the fallback used by create_image()
+    // when the particle species is not available in the dump buffer
+
+    if (nlo == 1 && nhi == particle->nspecies) ptranstype[0] = opacity;
     return 3;
   }
 
@@ -2070,6 +2310,9 @@ int DumpImage::modify_param(int narg, char **arg)
       if (surfcolorone == NULL)
         error->all(FLERR,"Invalid color in dump_modify command");
     } else if (scolor == PROC) {
+      for (int m = 0; m < ncount; m++)
+        if (image->color2rgb(ptrs[m]) == NULL)
+          error->all(FLERR,"Invalid color in dump_modify command");
       if (me+1 >= nlo && me+1 <= nhi) {
         int m = (me+1-nlo) % ncount;
         scolorproc = image->color2rgb(ptrs[m]);
@@ -2087,6 +2330,22 @@ int DumpImage::modify_param(int narg, char **arg)
     slinecolor = image->color2rgb(arg[1]);
     if (slinecolor == NULL)
       error->all(FLERR,"Invalid color in dump_modify command");
+    return 2;
+  }
+
+  if (strcmp(arg[0],"slinetrans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    slinetrans = atof(arg[1]);
+    if (slinetrans < 0.0 || slinetrans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
+    return 2;
+  }
+
+  if (strcmp(arg[0],"strans") == 0) {
+    if (narg < 2) error->all(FLERR,"Illegal dump_modify command");
+    strans = atof(arg[1]);
+    if (strans < 0.0 || strans > 1.0)
+      error->all(FLERR,"Illegal dump_modify command");
     return 2;
   }
 

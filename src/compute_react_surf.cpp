@@ -67,7 +67,6 @@ ComputeReactSurf::ComputeReactSurf(SPARTA *sparta, int narg, char **arg) :
       char *ptr = copy;
       while ((ptr = strtok(ptr,"/")) != (char *) NULL) {
         for (int ireaction = 0; ireaction < ntotal; ireaction++) {
-          reaction2col[ireaction][icol] = 0;
           if (which == REACTANT) {
             if (surf->sr[isr]->match_reactant(ptr,ireaction))
               reaction2col[ireaction][icol] = 1;
@@ -108,6 +107,8 @@ ComputeReactSurf::ComputeReactSurf(SPARTA *sparta, int narg, char **arg) :
 
 ComputeReactSurf::~ComputeReactSurf()
 {
+  if (copy || copymode) return;
+
   memory->destroy(reaction2col);
   memory->destroy(array_surf_tally);
   memory->destroy(tally2surf);
@@ -126,31 +127,48 @@ void ComputeReactSurf::init()
 
   // warn if any surfs in group are assigned to different surf react model
 
+  // count each surf exactly once, independent of # of procs:
+  //   explicit all: every proc stores all nsurf surfs in lines/tris,
+  //     so count them locally and do not sum across procs
+  //   explicit distributed: lines/tris = nlocal+nghost copies of surfs
+  //     overlapping my owned/ghost cells, so a surf can be stored on
+  //     several procs; instead count mylines/mytris (nown surfs I uniquely
+  //     own, union over procs = all surfs) and sum across procs
+
   lines = surf->lines;
   tris = surf->tris;
-  int nslocal = surf->nlocal;
+  int distributed = surf->distributed;
+
+  Surf::Line *slines = lines;
+  Surf::Tri *stris = tris;
+  int ncount = surf->nlocal;
+  if (distributed) {
+    slines = surf->mylines;
+    stris = surf->mytris;
+    ncount = surf->nown;
+  }
 
   bigint flag = 0;
   if (dim == 2) {
-    for (int i = 0; i < nslocal; i++) {
-      if (!(lines[i].mask & groupbit)) return;
-      if (lines[i].isr != isr) flag++;
+    for (int i = 0; i < ncount; i++) {
+      if (!(slines[i].mask & groupbit)) continue;
+      if (slines[i].isr != isr) flag++;
     }
   } else {
-    for (int i = 0; i < nslocal; i++) {
-      if (!(tris[i].mask & groupbit)) return;
-      if (tris[i].isr != isr) flag++;
+    for (int i = 0; i < ncount; i++) {
+      if (!(stris[i].mask & groupbit)) continue;
+      if (stris[i].isr != isr) flag++;
     }
   }
 
   bigint flagall;
-  if (surf->distributed) {
+  if (distributed) {
     MPI_Allreduce(&flag,&flagall,1,MPI_SPARTA_BIGINT,MPI_SUM,world);
   } else flagall = flag;
 
   if (flagall && comm->me == 0) {
     char str[128];
-    sprintf(str,
+    snprintf(str,sizeof(str),
             "Compute react/surf " BIGINT_FORMAT
             " surfs are not assigned to surf react model",flagall);
     error->warning(FLERR,str);
@@ -306,7 +324,7 @@ void ComputeReactSurf::grow_tally()
 bigint ComputeReactSurf::memory_usage()
 {
   bigint bytes = 0;
-  bytes += ntotal*maxtally * sizeof(double);    // array_surf_tally
+  bytes += (bigint) ntotal*maxtally * sizeof(double);    // array_surf_tally
   bytes += maxtally * sizeof(surfint);          // tally2surf
   return bytes;
 }

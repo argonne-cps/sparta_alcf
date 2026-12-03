@@ -47,7 +47,7 @@ ComputeCount::ComputeCount(SPARTA *sparta, int narg, char **arg) :
       if (imix < 0)
         error->all(FLERR,"Unknown species/mixture in compute count command");
       int igroup = particle->mixture[imix]->find_group(ptr+1);
-      if (imix < 0)
+      if (igroup < 0)
         error->all(FLERR,"Unknown mixture group in compute count command");
       *ptr = '/';
       if (nvalues == maxvalues) allocate(maxvalues+DELTAVALUES);
@@ -132,6 +132,11 @@ void ComputeCount::init()
     count = new int[maxspecies];
   }
 
+  // force re-tally on first invocation of a new run,
+  //   particles may have changed since last run on same timestep
+
+  lasttally = -1;
+
   // check if the group count in any accessed mixtures has changed
 
   int warn = 0;
@@ -184,7 +189,7 @@ void ComputeCount::compute_vector()
 {
   int i,m;
 
-  invoked_scalar = update->ntimestep;
+  invoked_vector = update->ntimestep;
 
   per_species_tally();
 

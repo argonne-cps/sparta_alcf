@@ -34,9 +34,11 @@ using namespace SPARTA_NS;
 /* ---------------------------------------------------------------------- */
 
 ComputeSurfKokkos::ComputeSurfKokkos(SPARTA *sparta, int narg, char **arg) :
-  ComputeSurf(sparta, narg, arg),
-  sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))},
-  sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+  ComputeSurf(sparta, narg, arg)
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
+  , sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))}
+  , sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+#endif
 {
   kokkos_flag = 1;
   compressed = 0;
@@ -44,9 +46,11 @@ ComputeSurfKokkos::ComputeSurfKokkos(SPARTA *sparta, int narg, char **arg) :
 }
 
 ComputeSurfKokkos::ComputeSurfKokkos(SPARTA *sparta) :
-  ComputeSurf(sparta),
-  sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))},
-  sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+  ComputeSurf(sparta)
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
+  , sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))}
+  , sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+#endif
 {
   copy = 1;
   compressed = 0;
@@ -84,6 +88,17 @@ void ComputeSurfKokkos::init()
 
 void ComputeSurfKokkos::init_normflux()
 {
+  // a tally cycle may be open (tallies on the device not yet used):
+  //   a grid change between the tallies and their output reaches here
+  //   via reallocate(), and the device index is replaced below; bring
+  //   the tallies to the host first, where their consumers read them
+  //   until the next clear()
+
+  if (!compressed && d_surf2tally.extent(0) > 0) {
+    surfint *dummy;
+    tallyinfo(dummy);
+  }
+
   ComputeSurf::init_normflux();
 
   int nsurf = surf->nlocal + surf->nghost;
@@ -95,12 +110,21 @@ void ComputeSurfKokkos::init_normflux()
   Kokkos::deep_copy(d_normflux,h_normflux);
 
   // Cannot realloc inside a Kokkos parallel region, so size tally2surf as nsurf
-  memoryKK->grow_kokkos(k_tally2surf,tally2surf,nsurf,"surf:tally2surf");
-  d_tally2surf = k_tally2surf.view_device();
-  d_surf2tally = DAT::t_int_1d("surf:surf2tally",nsurf);
-  Kokkos::deep_copy(d_surf2tally,-1);
+  // also called mid-cycle via reallocate() (e.g. fix balance) after tallies
+  //   were made but before they are consumed, so preserve surf2tally and
+  //   never shrink the tally storage, else the tallies would be lost
 
-  memoryKK->grow_kokkos(k_array_surf_tally,array_surf_tally,nsurf,ntotal,"surf:array_surf_tally");
+  int nold = d_surf2tally.extent(0);
+  int nalloc = MAX(nsurf,nold);
+  if (nalloc > nold) {
+    Kokkos::resize(d_surf2tally,nalloc);
+    Kokkos::deep_copy(Kokkos::subview(d_surf2tally,Kokkos::make_pair(nold,nalloc)),-1);
+  }
+
+  memoryKK->grow_kokkos(k_tally2surf,tally2surf,nalloc,"surf:tally2surf");
+  d_tally2surf = k_tally2surf.view_device();
+
+  memoryKK->grow_kokkos(k_array_surf_tally,array_surf_tally,nalloc,ntotal,"surf:array_surf_tally");
   d_array_surf_tally = k_array_surf_tally.view_device();
 }
 
@@ -108,6 +132,15 @@ void ComputeSurfKokkos::init_normflux()
 
 void ComputeSurfKokkos::clear()
 {
+  // tallyinfo() compresses the tally list in place on the host and claims the
+  // host for it.  A new cycle starts here: the device copy below is about to be
+  // zeroed and refilled by the tally kernels, so the two are deliberately
+  // parted and neither owes the other a copy.  Without this the modify_device()
+  // in post_surf_tally() would meet the outstanding host claim and abort.
+
+  k_tally2surf.clear_sync_state();
+  k_array_surf_tally.clear_sync_state();
+
   // reset all set surf2tally values to -1
   // called by Update at beginning of timesteps surf tallying is done
 
@@ -142,8 +175,21 @@ void ComputeSurfKokkos::pre_surf_tally()
   else
     ndup_array_surf_tally = Kokkos::Experimental::create_scatter_view<typename Kokkos::Experimental::ScatterSum, typename Kokkos::Experimental::ScatterNonDuplicated>(d_array_surf_tally);
 
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
   if (surf->nsr > KOKKOS_MAX_TOT_SURF_REACT)
     error->all(FLERR,"Kokkos currently supports a limited number of surface reaction methods");
+#else
+
+  // the buffers must be sized before anything is blitted into them.  surf->nsr
+  //   bounds the count of every individual style, so sizing both of them to it
+  //   needs no counting pass, and the loop below still runs pre_react() in
+  //   surf react list order
+
+  sr_idx_resize(k_sr_type_list,d_sr_type_list,surf->nsr);
+  sr_idx_resize(k_sr_map,d_sr_map,surf->nsr);
+  sr_buf_resize<SurfReactGlobalKokkos>(k_sr_global,d_sr_global,surf->nsr);
+  sr_buf_resize<SurfReactProbKokkos>(k_sr_prob,d_sr_prob,surf->nsr);
+#endif
 
   if (surf->nsr > 0) {
     int nglob,nprob;
@@ -151,26 +197,47 @@ void ComputeSurfKokkos::pre_surf_tally()
     for (int n = 0; n < surf->nsr; n++) {
       if (!surf->sr[n]->kokkosable)
         error->all(FLERR,"Must use Kokkos-enabled surface reaction method with Kokkos");
-      if (strcmp(surf->sr[n]->style,"global") == 0) {
+      if (strcmp(surf->sr[n]->style,"global") == 0 ||
+          strcmp(surf->sr[n]->style,"global/kk") == 0) {
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
         if (nglob >= KOKKOS_MAX_SURF_REACT_PER_TYPE)
           error->all(FLERR,"Kokkos currently supports two instances of each surface reaction method");
         sr_kk_global_copy[nglob].copy((SurfReactGlobalKokkos*)(surf->sr[n]));
-        sr_kk_global_copy[nglob].obj.pre_react();
-        sr_type_list[n] = 0;
-        sr_map[n] = nglob;
+#else
+        sr_buf_blit(k_sr_global,nglob,(SurfReactGlobalKokkos*)(surf->sr[n]));
+#endif
+        KK_SR_H_GLOBAL(nglob).pre_react();
+        KK_SR_H_TYPE(n) = 0;
+        KK_SR_H_MAP(n) = nglob;
         nglob++;
-      } else if (strcmp(surf->sr[n]->style,"prob") == 0) {
+      } else if (strcmp(surf->sr[n]->style,"prob") == 0 ||
+          strcmp(surf->sr[n]->style,"prob/kk") == 0) {
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
         if (nprob >= KOKKOS_MAX_SURF_REACT_PER_TYPE)
           error->all(FLERR,"Kokkos currently supports two instances of each surface reaction method");
         sr_kk_prob_copy[nprob].copy((SurfReactProbKokkos*)(surf->sr[n]));
-        sr_kk_prob_copy[nprob].obj.pre_react();
-        sr_type_list[n] = 1;
-        sr_map[n] = nprob;
+#else
+        sr_buf_blit(k_sr_prob,nprob,(SurfReactProbKokkos*)(surf->sr[n]));
+#endif
+        KK_SR_H_PROB(nprob).pre_react();
+        KK_SR_H_TYPE(n) = 1;
+        KK_SR_H_MAP(n) = nprob;
         nprob++;
       } else {
         error->all(FLERR,"Unknown Kokkos surface reaction method");
       }
     }
+
+#ifndef SPARTA_KOKKOS_FIXED_LISTS
+
+    // the models were blitted into the host image of the buffers and their
+    //   pre_react() ran there; push the result to the device
+
+    sr_buf_sync(k_sr_global,d_sr_global);
+    sr_buf_sync(k_sr_prob,d_sr_prob);
+    sr_idx_sync(k_sr_type_list,d_sr_type_list);
+    sr_idx_sync(k_sr_map,d_sr_map);
+#endif
   }
 }
 
@@ -192,8 +259,8 @@ void ComputeSurfKokkos::post_surf_tally()
   //  orphaned and its allocation never freed
 
   for (int n = 0; n < surf->nsr; n++) {
-    if (sr_type_list[n] == 0) sr_kk_global_copy[sr_map[n]].obj.post_react();
-    else sr_kk_prob_copy[sr_map[n]].obj.post_react();
+    if (KK_SR_H_TYPE(n) == 0) KK_SR_H_GLOBAL(KK_SR_H_MAP(n)).post_react();
+    else KK_SR_H_PROB(KK_SR_H_MAP(n)).post_react();
   }
 }
 
@@ -220,13 +287,16 @@ int ComputeSurfKokkos::tallyinfo(surfint *&ptr)
 
   // compress array_surf_tally
 
-  int nsurf = surf->nlocal + surf->nghost;
+  // walk the index as allocated: the local+ghost surf count may have
+  //   changed since (a grid change between the tallies and their use)
+
+  int nsurf = (int) d_surf2tally.extent(0);
   int istart = 0;
   int iend = nsurf-1;
 
   while (1) {
-    while (h_surf2tally[istart] != -1 && istart < nsurf-2) istart++;
-    while (h_surf2tally[iend] == -1 && iend > 0) iend--;
+    while (istart < nsurf && h_surf2tally[istart] != -1) istart++;
+    while (iend > 0 && h_surf2tally[iend] == -1) iend--;
     if (istart >= iend) {
       ntally = istart;
       break;
@@ -238,6 +308,14 @@ int ComputeSurfKokkos::tallyinfo(surfint *&ptr)
     h_surf2tally[iend] = -1;
     tally2surf[istart] = tally2surf[iend];
   }
+
+  // the compression above rewrote both arrays on the host.  Claim it: the dense
+  // list is what every consumer reads, and an unclaimed write is discarded by
+  // the next sync_host() or by the realloc in init_normflux(), which resizes
+  // whichever side the counters call newer.
+
+  k_tally2surf.modify_host();
+  k_array_surf_tally.modify_host();
 
   return ntally;
 }
@@ -268,7 +346,7 @@ void ComputeSurfKokkos::grow_tally()
   // Cannot realloc inside a Kokkos parallel region, so size tally2surf the
   //  same as surf2tally
 
-  int nsurf = surf->nlocal + surf->nghost;
+  int nsurf = d_surf2tally.extent(0);
 
   memoryKK->grow_kokkos(k_tally2surf,tally2surf,nsurf,"surf:tally2surf");
   d_tally2surf = k_tally2surf.view_device();

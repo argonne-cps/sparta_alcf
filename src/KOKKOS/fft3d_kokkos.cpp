@@ -68,6 +68,10 @@ FFT3dKokkos<DeviceType>::FFT3dKokkos(SPARTA *sparta, MPI_Comm comm, int nfast, i
   //  recursive function calls in KISS FFT and the default per-thread
   //  stack size on GPUs needs to be increased to prevent stack overflows
   //  for reasonably sized FFTs
+  // NOTE: only CUDA is handled below.  HIP has the same recursion and the
+  //  same default-stack problem, and hipDeviceSetLimit(hipLimitStackSize,...)
+  //  is the equivalent call, but it is untested here -- a KISS FFT large
+  //  enough to recurse deeply may still overflow the stack on AMD GPUs.
   #if defined (KOKKOS_ENABLE_CUDA)
     size_t stack_size;
     cudaDeviceGetLimit(&stack_size,cudaLimitStackSize);
@@ -150,9 +154,9 @@ public:
   typedef DeviceType device_type;
   typedef FFTArrayTypes<DeviceType> FFT_AT;
   typename FFT_AT::t_FFT_DATA_1d_um d_out;
-  int norm;
+  FFT_SCALAR norm;
 
-  norm_functor(typename FFT_AT::t_FFT_DATA_1d &d_out_, int norm_):
+  norm_functor(typename FFT_AT::t_FFT_DATA_1d &d_out_, FFT_SCALAR norm_):
     d_out(d_out_),norm(norm_) {}
 
   KOKKOS_INLINE_FUNCTION
@@ -177,25 +181,41 @@ public:
   typedef DeviceType device_type;
   typedef FFTArrayTypes<DeviceType> FFT_AT;
   typename FFT_AT::t_FFT_DATA_1d_um d_data,d_tmp;
+  typename FFT_AT::t_FFT_DATA_1d d_scr;    // per-transform scratch, p_max entries each
   kiss_fft_state_kokkos<DeviceType> st;
-  int length;
+  int length,nscr;
 
   kiss_fft_functor() = default;
 
-  kiss_fft_functor(typename FFT_AT::t_FFT_DATA_1d &d_data_,typename FFT_AT::t_FFT_DATA_1d &d_tmp_, kiss_fft_state_kokkos<DeviceType> &st_, int length_):
+  // each concurrent 1d FFT (parallel_for index i) gets a private scratch
+  //   slice of nscr entries for kf_bfly_generic, starting at i*nscr
+  // d_scr_ = plan->d_kissscr, sized at plan creation by kiss_scratch_size()
+  //   for the largest stage, so no allocation here
+
+  kiss_fft_functor(typename FFT_AT::t_FFT_DATA_1d &d_data_,typename FFT_AT::t_FFT_DATA_1d &d_tmp_, kiss_fft_state_kokkos<DeviceType> &st_, int length_, typename FFT_AT::t_FFT_DATA_1d &d_scr_):
     d_data(d_data_),
     d_tmp(d_tmp_),
+    d_scr(d_scr_),
     st(st_)
     {
       length = length_;
+      nscr = MAX(1,st.p_max);
     }
 
   KOKKOS_INLINE_FUNCTION
   void operator() (const int &i) const {
     const int offset = i*length;
-    KissFFTKokkos<DeviceType>::kiss_fft_kokkos(st,d_data,d_tmp,offset);
+    KissFFTKokkos<DeviceType>::kiss_fft_kokkos(st,d_data,d_tmp,offset,d_scr,i*nscr);
   }
 };
+
+// scratch entries a kiss_fft_functor needs for ntransform concurrent 1d FFTs
+
+template<class DeviceType>
+static size_t kiss_scratch_size(const kiss_fft_state_kokkos<DeviceType> &st, int ntransform)
+{
+  return (size_t)MAX(1,ntransform)*MAX(1,st.p_max);
+}
 #endif
 
 template<class DeviceType>
@@ -251,9 +271,9 @@ void FFT3dKokkos<DeviceType>::fft_3d_kokkos(typename FFT_AT::t_FFT_DATA_1d d_in,
      typename FFT_AT::t_FFT_DATA_1d(Kokkos::view_alloc("fft_3d:tmp",Kokkos::WithoutInitializing),d_data.extent(0));
     kiss_fft_functor<DeviceType> f;
     if (flag == 1)
-      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_forward,length);
+      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_forward,length,plan->d_kissscr);
     else
-      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_backward,length);
+      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_backward,length,plan->d_kissscr);
     Kokkos::parallel_for(total/length,f);
     d_data = d_tmp;
   #endif
@@ -300,9 +320,9 @@ void FFT3dKokkos<DeviceType>::fft_3d_kokkos(typename FFT_AT::t_FFT_DATA_1d d_in,
   #else
     d_tmp = typename FFT_AT::t_FFT_DATA_1d(Kokkos::view_alloc("fft_3d:tmp",Kokkos::WithoutInitializing),d_data.extent(0));
     if (flag == 1)
-      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_forward,length);
+      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_forward,length,plan->d_kissscr);
     else
-      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_backward,length);
+      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_backward,length,plan->d_kissscr);
     Kokkos::parallel_for(total/length,f);
     d_data = d_tmp;
   #endif
@@ -349,11 +369,15 @@ void FFT3dKokkos<DeviceType>::fft_3d_kokkos(typename FFT_AT::t_FFT_DATA_1d d_in,
   #else
     d_tmp = typename FFT_AT::t_FFT_DATA_1d(Kokkos::view_alloc("fft_3d:tmp",Kokkos::WithoutInitializing),d_data.extent(0));
     if (flag == 1)
-      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_forward,length);
+      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_forward,length,plan->d_kissscr);
     else
-      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_backward,length);
+      f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_backward,length,plan->d_kissscr);
     Kokkos::parallel_for(total/length,f);
     d_data = d_tmp;
+    // KISS is out-of-place: without a post-remap, result must still land in out
+    if (!plan->post_plan)
+      Kokkos::deep_copy(Kokkos::subview(d_out,std::make_pair(0,total)),
+                        Kokkos::subview(d_tmp,std::make_pair(0,total)));
   #endif
 
   // post-remap to put data in output format if needed
@@ -458,10 +482,10 @@ struct fft_plan_3d_kokkos<DeviceType>* FFT3dKokkos<DeviceType>::fft_3d_create_pl
   else {
     first_ilo = 0;
     first_ihi = nfast - 1;
-    first_jlo = ip1*nmid/np1;
-    first_jhi = (ip1+1)*nmid/np1 - 1;
-    first_klo = ip2*nslow/np2;
-    first_khi = (ip2+1)*nslow/np2 - 1;
+    first_jlo = (bigint) ip1*nmid/np1;
+    first_jhi = (bigint) (ip1+1)*nmid/np1 - 1;
+    first_klo = (bigint) ip2*nslow/np2;
+    first_khi = (bigint) (ip2+1)*nslow/np2 - 1;
     plan->pre_plan =
       remapKK->remap_3d_create_plan_kokkos(comm,in_ilo,in_ihi,in_jlo,in_jhi,in_klo,in_khi,
                            first_ilo,first_ihi,first_jlo,first_jhi,
@@ -479,12 +503,12 @@ struct fft_plan_3d_kokkos<DeviceType>* FFT3dKokkos<DeviceType>::fft_3d_create_pl
   // choose which axis is split over np1 vs np2 to minimize communication
   // second indices = distribution after 2nd set of FFTs
 
-  second_ilo = ip1*nfast/np1;
-  second_ihi = (ip1+1)*nfast/np1 - 1;
+  second_ilo = (bigint) ip1*nfast/np1;
+  second_ihi = (bigint) (ip1+1)*nfast/np1 - 1;
   second_jlo = 0;
   second_jhi = nmid - 1;
-  second_klo = ip2*nslow/np2;
-  second_khi = (ip2+1)*nslow/np2 - 1;
+  second_klo = (bigint) ip2*nslow/np2;
+  second_khi = (bigint) (ip2+1)*nslow/np2 - 1;
   plan->mid1_plan =
       remapKK->remap_3d_create_plan_kokkos(comm,
                            first_ilo,first_ihi,first_jlo,first_jhi,
@@ -518,10 +542,10 @@ struct fft_plan_3d_kokkos<DeviceType>* FFT3dKokkos<DeviceType>::fft_3d_create_pl
     third_khi = out_khi;
   }
   else {
-    third_ilo = ip1*nfast/np1;
-    third_ihi = (ip1+1)*nfast/np1 - 1;
-    third_jlo = ip2*nmid/np2;
-    third_jhi = (ip2+1)*nmid/np2 - 1;
+    third_ilo = (bigint) ip1*nfast/np1;
+    third_ihi = (bigint) (ip1+1)*nfast/np1 - 1;
+    third_jlo = (bigint) ip2*nmid/np2;
+    third_jhi = (bigint) (ip2+1)*nmid/np2 - 1;
     third_klo = 0;
     third_khi = nslow - 1;
   }
@@ -798,13 +822,30 @@ struct fft_plan_3d_kokkos<DeviceType>* FFT3dKokkos<DeviceType>::fft_3d_create_pl
     plan->cfg_slow_backward = KissFFTKokkos<DeviceType>::kiss_fft_alloc_kokkos(nslow,1,nullptr,nullptr);
   }
 
+  // one scratch buffer for kf_bfly_generic shared by all stages and calls,
+  //   stages run one after another; sized for the largest stage
+  // freed with the plan (view member)
+
+  {
+    const int ntrans1 = plan->total1/plan->length1;
+    const int ntrans2 = plan->total2/plan->length2;
+    const int ntrans3 = plan->total3/plan->length3;
+    size_t nkissscr = kiss_scratch_size(plan->cfg_fast_forward,ntrans1);
+    nkissscr = MAX(nkissscr,kiss_scratch_size(plan->cfg_fast_backward,ntrans1));
+    nkissscr = MAX(nkissscr,kiss_scratch_size(plan->cfg_mid_forward,ntrans2));
+    nkissscr = MAX(nkissscr,kiss_scratch_size(plan->cfg_mid_backward,ntrans2));
+    nkissscr = MAX(nkissscr,kiss_scratch_size(plan->cfg_slow_forward,ntrans3));
+    nkissscr = MAX(nkissscr,kiss_scratch_size(plan->cfg_slow_backward,ntrans3));
+    plan->d_kissscr = typename FFT_AT::t_FFT_DATA_1d(Kokkos::view_alloc("fft3d:kissscratch",Kokkos::WithoutInitializing),nkissscr);
+  }
+
 #endif
 
   if (scaled == 0)
     plan->scaled = 0;
   else {
     plan->scaled = 1;
-    plan->norm = 1.0/(nfast*nmid*nslow);
+    plan->norm = 1.0/((double) nfast*nmid*nslow);
     plan->normnum = (out_ihi-out_ilo+1) * (out_jhi-out_jlo+1) *
       (out_khi-out_klo+1);
   }
@@ -840,10 +881,17 @@ void FFT3dKokkos<DeviceType>::fft_3d_destroy_plan_kokkos(struct fft_plan_3d_kokk
   FFTW_API(destroy_plan)(plan->plan_fast_forward);
   FFTW_API(destroy_plan)(plan->plan_fast_backward);
 
-#if defined (FFT_KOKKOS_FFTW_THREADS)
-  FFTW_API(cleanup_threads)();
-#endif
+  // no FFTW_API(cleanup_threads)() here: it would invalidate the plans of
+  // any other live FFT2dKokkos/FFT3dKokkos object (CPU FFT never calls it)
 
+#elif defined(FFT_KOKKOS_CUFFT)
+  cufftDestroy(plan->plan_fast);
+  cufftDestroy(plan->plan_mid);
+  cufftDestroy(plan->plan_slow);
+#elif defined(FFT_KOKKOS_HIPFFT)
+  hipfftDestroy(plan->plan_fast);
+  hipfftDestroy(plan->plan_mid);
+  hipfftDestroy(plan->plan_slow);
 #elif defined (FFT_KOKKOS_KISS)
   delete kissfftKK;
 #endif
@@ -915,7 +963,7 @@ void FFT3dKokkos<DeviceType>::fft_3d_1d_only_kokkos(typename FFT_AT::t_FFT_DATA_
   // data is just an array of 0.0
 
 #if defined(FFT_KOKKOS_MKL_GPU)
-  if (flag == -1) {
+  if (flag == 1) {
     oneapi::mkl::dft::compute_forward(*(plan->desc_fast), (FFT_SCALAR*)d_data.data());
     oneapi::mkl::dft::compute_forward(*(plan->desc_mid), (FFT_SCALAR*)d_data.data());
     oneapi::mkl::dft::compute_forward(*(plan->desc_slow), (FFT_SCALAR*)d_data.data());
@@ -925,7 +973,7 @@ void FFT3dKokkos<DeviceType>::fft_3d_1d_only_kokkos(typename FFT_AT::t_FFT_DATA_
     oneapi::mkl::dft::compute_backward(*(plan->desc_slow), (FFT_SCALAR*)d_data.data());
   }
 #elif defined(FFT_KOKKOS_MKL)
-  if (flag == -1) {
+  if (flag == 1) {
     DftiComputeForward(plan->handle_fast,d_data.data());
     DftiComputeForward(plan->handle_mid,d_data.data());
     DftiComputeForward(plan->handle_slow,d_data.data());
@@ -935,7 +983,7 @@ void FFT3dKokkos<DeviceType>::fft_3d_1d_only_kokkos(typename FFT_AT::t_FFT_DATA_
     DftiComputeBackward(plan->handle_slow,d_data.data());
   }
 #elif defined(FFT_KOKKOS_FFTW3) || defined(FFT_KOKKOS_NVPL)
-  if (flag == -1) {
+  if (flag == 1) {
     FFTW_API(execute_dft)(plan->plan_fast_forward,(FFT_KOKKOS_DATA*)d_data.data(),(FFT_KOKKOS_DATA*)d_data.data());
     FFTW_API(execute_dft)(plan->plan_mid_forward,(FFT_KOKKOS_DATA*)d_data.data(),(FFT_KOKKOS_DATA*)d_data.data());
     FFTW_API(execute_dft)(plan->plan_slow_forward,(FFT_KOKKOS_DATA*)d_data.data(),(FFT_KOKKOS_DATA*)d_data.data());
@@ -956,23 +1004,23 @@ void FFT3dKokkos<DeviceType>::fft_3d_1d_only_kokkos(typename FFT_AT::t_FFT_DATA_
   kiss_fft_functor<DeviceType> f;
     typename FFT_AT::t_FFT_DATA_1d d_tmp =
      typename FFT_AT::t_FFT_DATA_1d(Kokkos::view_alloc("fft_3d:tmp",Kokkos::WithoutInitializing),d_data.extent(0));
-  if (flag == -1) {
-    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_forward,length1);
+  if (flag == 1) {
+    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_forward,length1,plan->d_kissscr);
     Kokkos::parallel_for(total1/length1,f);
 
-    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_forward,length2);
+    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_forward,length2,plan->d_kissscr);
     Kokkos::parallel_for(total2/length2,f);
 
-    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_forward,length3);
+    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_forward,length3,plan->d_kissscr);
     Kokkos::parallel_for(total3/length3,f);
   } else {
-    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_backward,length1);
+    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_fast_backward,length1,plan->d_kissscr);
     Kokkos::parallel_for(total1/length1,f);
 
-    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_backward,length2);
+    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_mid_backward,length2,plan->d_kissscr);
     Kokkos::parallel_for(total2/length2,f);
 
-    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_backward,length3);
+    f = kiss_fft_functor<DeviceType>(d_data,d_tmp,plan->cfg_slow_backward,length3,plan->d_kissscr);
     Kokkos::parallel_for(total3/length3,f);
   }
 #endif
@@ -980,7 +1028,7 @@ void FFT3dKokkos<DeviceType>::fft_3d_1d_only_kokkos(typename FFT_AT::t_FFT_DATA_
   // scaling if required
   // limit num to size of data
 
-  if (flag == 1 && plan->scaled) {
+  if (flag == -1 && plan->scaled) {
     FFT_SCALAR norm = plan->norm;
     int num = MIN(plan->normnum,nsize);
 

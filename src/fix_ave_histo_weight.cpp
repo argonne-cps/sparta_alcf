@@ -54,27 +54,27 @@ FixAveHistoWeight::FixAveHistoWeight(SPARTA *spa, int narg, char **arg) :
 
   // check that length of 2 values is the same
 
-  int size[2];
+  // in scalar mode each input is a single value
+
+  int size[2] = {0,0};
 
   for (int i = 0; i < nvalues; i++) {
     if (which[i] == X || which[i] == V) {
       size[i] = particle->nlocal;
-    } else if (which[i] == COMPUTE && kind == GLOBAL && mode == SCALAR) {
-      int icompute = modify->find_compute(ids[i]);
-      size[i] = modify->compute[icompute]->size_vector;
+    } else if (kind == GLOBAL && mode == SCALAR) {
+      size[i] = 1;
     } else if (which[i] == COMPUTE && kind == GLOBAL && mode == VECTOR) {
       int icompute = modify->find_compute(ids[i]);
-      size[i] = modify->compute[icompute]->size_array_rows;
+      if (argindex[i] == 0) size[i] = modify->compute[icompute]->size_vector;
+      else size[i] = modify->compute[icompute]->size_array_rows;
     } else if (which[i] == COMPUTE && kind == PERPARTICLE) {
       size[i] = particle->nlocal;
     } else if (which[i] == COMPUTE && kind == PERGRID) {
       size[i] = grid->nlocal;
-    } else if (which[i] == FIX && kind == GLOBAL && mode == SCALAR) {
-      int ifix = modify->find_fix(ids[i]);
-      size[i] = modify->fix[ifix]->size_vector;
     } else if (which[i] == FIX && kind == GLOBAL && mode == VECTOR) {
       int ifix = modify->find_fix(ids[i]);
-      size[i]= modify->fix[ifix]->size_array_rows;
+      if (argindex[i] == 0) size[i] = modify->fix[ifix]->size_vector;
+      else size[i] = modify->fix[ifix]->size_array_rows;
     } else if (which[i] == FIX && kind == PERPARTICLE) {
       size[i] = particle->nlocal;
     } else if (which[i] == FIX && kind == PERGRID) {
@@ -191,10 +191,14 @@ void FixAveHistoWeight::calculate_weights()
         weights = vectorwt;
         stridewt = 1;
       } else if (j == 0) {
+        if (compute->post_process_isurf_grid_flag)
+          compute->post_process_isurf_grid();
         weights = compute->vector_grid;
         stridewt = 1;
-      } else if (compute->array_grid) {
-        weights = &compute->array_grid[0][j-1];
+      } else {
+        if (compute->post_process_isurf_grid_flag)
+          compute->post_process_isurf_grid();
+        if (compute->array_grid) weights = &compute->array_grid[0][j-1];
         stridewt = compute->size_per_grid_cols;
       }
     }
@@ -225,7 +229,7 @@ void FixAveHistoWeight::calculate_weights()
         weights = fix->vector_particle;
         stridewt = 1;
       } else if (fix->array_particle) {
-        weights = fix->array_particle[j-1];
+        weights = &fix->array_particle[0][j-1];
         stridewt = fix->size_per_particle_cols;
       }
 
@@ -319,8 +323,8 @@ void FixAveHistoWeight::bin_one(double value)
 
 void FixAveHistoWeight::bin_vector(int n, double *values, int stride)
 {
-  int m = 0;
-  int mwt = 0;
+  bigint m = 0;
+  bigint mwt = 0;
   for (int i = 0; i < n; i++) {
     bin_one_weight(values[m],weights[mwt]);
     m += stride;
@@ -337,13 +341,14 @@ void FixAveHistoWeight::bin_vector(int n, double *values, int stride)
 void FixAveHistoWeight::bin_particles(int attribute, int index)
 {
   Particle::OnePart *particles = particle->particles;
-  int *s2g = particle->mixture[imix]->species2group;
+  int *s2g = NULL;
+  if (mixflag) s2g = particle->mixture[imix]->species2group;
   int nlocal = particle->nlocal;
 
   Region *region;
   if (regionflag) region = domain->regions[iregion];
 
-  int mwt = 0;
+  bigint mwt = 0;
 
   if (attribute == X) {
     if (regionflag && mixflag) {
@@ -409,14 +414,15 @@ void FixAveHistoWeight::bin_particles(int attribute, int index)
 void FixAveHistoWeight::bin_particles(double *values, int stride)
 {
   Particle::OnePart *particles = particle->particles;
-  int *s2g = particle->mixture[imix]->species2group;
+  int *s2g = NULL;
+  if (mixflag) s2g = particle->mixture[imix]->species2group;
   int nlocal = particle->nlocal;
 
   Region *region;
   if (regionflag) region = domain->regions[iregion];
 
-  int m = 0;
-  int mwt = 0;
+  bigint m = 0;
+  bigint mwt = 0;
 
   if (regionflag && mixflag) {
     for (int i = 0; i < nlocal; i++) {
@@ -458,8 +464,8 @@ void FixAveHistoWeight::bin_grid_cells(double *values, int stride)
   Grid::ChildInfo *cinfo = grid->cinfo;
   int nglocal = grid->nlocal;
 
-  int m = 0;
-  int mwt = 0;
+  bigint m = 0;
+  bigint mwt = 0;
 
   if (groupflag) {
     for (int i = 0; i < nglocal; i++) {

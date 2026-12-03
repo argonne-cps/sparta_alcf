@@ -38,6 +38,14 @@
 #include <ctime>
 #include <stdexcept>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 /*
  * Mini regex-module adapted from https://github.com/kokke/tiny-regex-c
  * which is in the public domain.
@@ -123,7 +131,7 @@ void utils::missing_cmd_args(const std::string &file, int line, const std::strin
                              Error *error)
 {
   char msg[128];
-  sprintf(msg,"Illegal %s command: missing argument(s)",cmd.c_str());
+  snprintf(msg,sizeof(msg),"Illegal %s command: missing argument(s)",cmd.c_str());
   if (error) error->all(file.c_str(), line, msg);
 }
 
@@ -217,7 +225,7 @@ double utils::numeric(const char *file, int line, const std::string &str, bool d
 
   double rv = 0;
   char msg[128];
-  sprintf(msg,"Floating point number %s in input script or data file is invalid", buf.c_str());
+  snprintf(msg,sizeof(msg),"Floating point number %s in input script or data file is invalid", buf.c_str());
   try {
     std::size_t endpos;
     rv = std::stod(buf, &endpos);
@@ -233,7 +241,7 @@ double utils::numeric(const char *file, int line, const std::string &str, bool d
     else
       sparta->error->all(file, line, msg);
   } catch (std::out_of_range const &) {
-    sprintf(msg,"Floating point number %s in input script or data file is out of range", buf.c_str());
+    snprintf(msg,sizeof(msg),"Floating point number %s in input script or data file is out of range", buf.c_str());
     if (do_abort)
       sparta->error->one(file, line, msg);
     else
@@ -285,7 +293,7 @@ int utils::inumeric(const char *file, int line, const std::string &str, bool do_
 
   int rv = 0;
   char msg[128];
-  sprintf(msg,"Integer %s in input script or data file is invalid", buf.c_str());
+  snprintf(msg,sizeof(msg),"Integer %s in input script or data file is invalid", buf.c_str());
   try {
     std::size_t endpos;
     rv = std::stoi(buf, &endpos);
@@ -302,7 +310,7 @@ int utils::inumeric(const char *file, int line, const std::string &str, bool do_
       sparta->error->all(file, line, msg);
   } catch (std::out_of_range const &) {
     char msg[128];
-    sprintf(msg,"Integer %s in input script or data file is out of range", buf.c_str());
+    snprintf(msg,sizeof(msg),"Integer %s in input script or data file is out of range", buf.c_str());
     if (do_abort)
       sparta->error->one(file, line, msg);
     else
@@ -355,7 +363,7 @@ bigint utils::bnumeric(const char *file, int line, const std::string &str, bool 
 
   long long rv = 0;
   char msg[128];
-  sprintf(msg,"Integer %s in input script or data file is invalid", buf.c_str());
+  snprintf(msg,sizeof(msg),"Integer %s in input script or data file is invalid", buf.c_str());
   try {
     std::size_t endpos;
     rv = std::stoll(buf, &endpos);
@@ -373,7 +381,7 @@ bigint utils::bnumeric(const char *file, int line, const std::string &str, bool 
       sparta->error->all(file, line, msg);
   } catch (std::out_of_range const &) {
     char msg[128];
-    sprintf(msg,"Integer %s in input script or data file is out of range", buf.c_str());
+    snprintf(msg,sizeof(msg),"Integer %s in input script or data file is out of range", buf.c_str());
     if (do_abort)
       sparta->error->one(file, line, msg);
     else
@@ -981,4 +989,28 @@ static int matchpattern(regex_t *pattern, const char *text, int *matchlen)
   *matchlen = pre;
   return 0;
 }
+}
+
+/* ----------------------------------------------------------------------
+   check if process has superuser (root) or administrator privileges
+   adapted from platform::is_superuser() in LAMMPS
+------------------------------------------------------------------------- */
+
+bool utils::is_superuser()
+{
+#if defined(_WIN32)
+  // a process started with "Run as administrator" has an elevated access token
+  bool elevated = false;
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    TOKEN_ELEVATION elevation;
+    DWORD size = sizeof(elevation);
+    if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size))
+      elevated = (elevation.TokenIsElevated != 0);
+    CloseHandle(token);
+  }
+  return elevated;
+#else
+  return (geteuid() == 0);
+#endif
 }

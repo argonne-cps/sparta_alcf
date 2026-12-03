@@ -25,6 +25,8 @@
 #include "error.h"
 #include "particle_kokkos.h"
 #include "grid_kokkos.h"
+#include "surf_kokkos.h"
+#include "sparta_masks.h"
 #include "kokkos.h"
 
 using namespace SPARTA_NS;
@@ -88,6 +90,15 @@ void ModifyKokkos::end_of_step()
 
       sparta->kokkos->auto_sync = prev_auto_sync;
       particle_kk->modify(fix[j]->execution_space,fix[j]->datamask_modify);
+
+      // a non-Kokkos fix may have rebuilt the grid and surfs on the host
+      //   (fix ablate regenerating implicit surfaces).  Resync now, not after
+      //   the whole batch: a later fix in the batch would otherwise read the
+      //   stale device grid and the per-cell particle lists built for the
+      //   pre-change grid.  Kokkos fixes that rebuild the grid (adapt,
+      //   balance) already do this inside their own end_of_step()
+
+      if (grid->changed) ((GridKokkos*) grid)->resync_after_host_change();
     }
 }
 
@@ -222,6 +233,17 @@ void ModifyKokkos::grid_changed()
 
 void ModifyKokkos::custom_surf_changed()
 {
+  // the callers (fix custom surf, fix surf/temp) have just written the owned
+  //   per-surf custom values on the host through the plain pointers, inside
+  //   a run, and nothing claims that write: without this the next
+  //   sync(Device,CUSTOM_MASK) copies nothing and the device copy stays stale.
+  // modify(Host) after the write is safe: no device code claims surf custom
+  //   data (modify(Device) is never called on it), so the device side cannot
+  //   be newer here and there is nothing a sync(Host) before the write
+  //   could have owed the host
+
+  if (surf->exist) ((SurfKokkos*) surf)->modify(Host,CUSTOM_MASK);
+
   for (int i = 0; i < n_custom_surf_changed; i++) {
     int j = list_custom_surf_changed[i];
     particle_kk->sync(fix[j]->execution_space,fix[j]->datamask_read);
@@ -279,17 +301,23 @@ void ModifyKokkos::gas_react(int index)
    invoke surf_react() method, only for relevant fixes
 ------------------------------------------------------------------------- */
 
-void ModifyKokkos::surf_react(Particle::OnePart *iorig, int &i, int &)
+void ModifyKokkos::surf_react(Particle::OnePart *iorig, int &i, int &j)
 {
-  for (int m = 0; m < n_surf_react; m++) {
-    int j = list_surf_react[m];
-    particle_kk->sync(fix[j]->execution_space,fix[j]->datamask_read);
-    int prev_auto_sync = sparta->kokkos->auto_sync;
-    if (!fix[j]->kokkos_flag) sparta->kokkos->auto_sync = 1;
+  // the fix index is ifix here, not j: j is the caller's index of the second
+  //   post-reaction particle (negative for an exchange reaction), which the
+  //   fix reads and writes back -- e.g. FixAmbipolar::surf_react() sets it to
+  //   -1 to tell the caller to delete an electron it just created.  Shadowing
+  //   it with the fix index would hand the fix a particle index it never meant
 
-    fix[list_surf_react[m]]->surf_react(iorig,i,j);
+  for (int m = 0; m < n_surf_react; m++) {
+    int ifix = list_surf_react[m];
+    particle_kk->sync(fix[ifix]->execution_space,fix[ifix]->datamask_read);
+    int prev_auto_sync = sparta->kokkos->auto_sync;
+    if (!fix[ifix]->kokkos_flag) sparta->kokkos->auto_sync = 1;
+
+    fix[ifix]->surf_react(iorig,i,j);
 
     sparta->kokkos->auto_sync = prev_auto_sync;
-    particle_kk->modify(fix[j]->execution_space,fix[j]->datamask_modify);
+    particle_kk->modify(fix[ifix]->execution_space,fix[ifix]->datamask_modify);
   }
 }

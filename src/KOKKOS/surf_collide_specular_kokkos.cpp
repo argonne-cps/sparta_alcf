@@ -29,19 +29,22 @@ using namespace SPARTA_NS;
 SurfCollideSpecularKokkos::SurfCollideSpecularKokkos(SPARTA *sparta, int narg, char **arg) :
   SurfCollideSpecular(sparta, narg, arg),
   fix_ambi_kk_copy(sparta),
-  fix_vibmode_kk_copy(sparta),
-  sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))},
-  sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+  fix_vibmode_kk_copy(sparta)
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
+  , sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))}
+  , sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+  , sr_kk_adsorb_copy{VAL_2(KKCopy<SurfReactAdsorbKokkos>(sparta))}
+#endif
 {
   kokkosable = 1;
 
   // use 1D view for scalars to reduce GPU memory operations
 
-  d_scalars = t_int_2("surf_collide_specular:scalars");
+  d_scalars = t_bigint_2("surf_collide_specular:scalars");
   d_nsingle = Kokkos::subview(d_scalars,0);
   d_nreact_one = Kokkos::subview(d_scalars,1);
 
-  h_scalars = t_host_int_2("surf_collide_specular:scalars_mirror");
+  h_scalars = t_host_bigint_2("surf_collide_specular:scalars_mirror");
   h_nsingle = Kokkos::subview(h_scalars,0);
   h_nreact_one = Kokkos::subview(h_scalars,1);
 }
@@ -51,9 +54,12 @@ SurfCollideSpecularKokkos::SurfCollideSpecularKokkos(SPARTA *sparta, int narg, c
 SurfCollideSpecularKokkos::SurfCollideSpecularKokkos(SPARTA *sparta) :
   SurfCollideSpecular(sparta),
   fix_ambi_kk_copy(sparta),
-  fix_vibmode_kk_copy(sparta),
-  sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))},
-  sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+  fix_vibmode_kk_copy(sparta)
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
+  , sr_kk_global_copy{VAL_2(KKCopy<SurfReactGlobalKokkos>(sparta))}
+  , sr_kk_prob_copy{VAL_2(KKCopy<SurfReactProbKokkos>(sparta))}
+  , sr_kk_adsorb_copy{VAL_2(KKCopy<SurfReactAdsorbKokkos>(sparta))}
+#endif
 {
   copy = 1;
 }
@@ -73,13 +79,15 @@ void SurfCollideSpecularKokkos::init()
   vfix_kk = NULL;
 
   for (int ifix = 0; ifix < modify->nfix; ifix++) {
-    if (strcmp(modify->fix[ifix]->style,"ambipolar") == 0) {
+    if (strcmp(modify->fix[ifix]->style,"ambipolar") == 0 ||
+        strcmp(modify->fix[ifix]->style,"ambipolar/kk") == 0) {
       ambi_flag = 1;
       FixAmbipolar *afix = (FixAmbipolar *) modify->fix[ifix];
       if (!afix->kokkos_flag)
         error->all(FLERR,"Must use fix ambipolar/kk when Kokkos is enabled");
       afix_kk = (FixAmbipolarKokkos*)afix;
-    } else if (strcmp(modify->fix[ifix]->style,"vibmode") == 0) {
+    } else if (strcmp(modify->fix[ifix]->style,"vibmode") == 0 ||
+               strcmp(modify->fix[ifix]->style,"vibmode/kk") == 0) {
       vibmode_flag = 1;
       FixVibmode *vfix = (FixVibmode *) modify->fix[ifix];
       if (!vfix->kokkos_flag)
@@ -103,35 +111,84 @@ void SurfCollideSpecularKokkos::pre_collide()
     fix_vibmode_kk_copy.copy(vfix_kk);
   }
 
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
   if (surf->nsr > KOKKOS_MAX_TOT_SURF_REACT)
     error->all(FLERR,"Kokkos currently supports a limited number of surface reaction methods");
+#else
+
+  // the buffers must be sized before anything is blitted into them.  surf->nsr
+  //   bounds the count of every individual style, so sizing all of them to it
+  //   needs no counting pass, and the loop below still runs pre_react() in
+  //   surf react list order
+
+  sr_idx_resize(k_sr_type_list,d_sr_type_list,surf->nsr);
+  sr_idx_resize(k_sr_map,d_sr_map,surf->nsr);
+  sr_buf_resize<SurfReactGlobalKokkos>(k_sr_global,d_sr_global,surf->nsr);
+  sr_buf_resize<SurfReactProbKokkos>(k_sr_prob,d_sr_prob,surf->nsr);
+  sr_buf_resize<SurfReactAdsorbKokkos>(k_sr_adsorb,d_sr_adsorb,surf->nsr);
+#endif
 
   if (surf->nsr > 0) {
-    int nglob,nprob;
-    nglob = nprob = 0;
+    int nglob,nprob,nadsorb;
+    nglob = nprob = nadsorb = 0;
     for (int n = 0; n < surf->nsr; n++) {
       if (!surf->sr[n]->kokkosable)
         error->all(FLERR,"Must use Kokkos-enabled surface reaction method with Kokkos");
-      if (strcmp(surf->sr[n]->style,"global") == 0) {
+      if (strcmp(surf->sr[n]->style,"global") == 0 ||
+          strcmp(surf->sr[n]->style,"global/kk") == 0) {
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
         if (nglob >= KOKKOS_MAX_SURF_REACT_PER_TYPE)
           error->all(FLERR,"Kokkos currently supports two instances of each surface reaction method");
         sr_kk_global_copy[nglob].copy((SurfReactGlobalKokkos*)(surf->sr[n]));
-        sr_kk_global_copy[nglob].obj.pre_react();
-        sr_type_list[n] = 0;
-        sr_map[n] = nglob;
+#else
+        sr_buf_blit(k_sr_global,nglob,(SurfReactGlobalKokkos*)(surf->sr[n]));
+#endif
+        KK_SR_H_GLOBAL(nglob).pre_react();
+        KK_SR_H_TYPE(n) = 0;
+        KK_SR_H_MAP(n) = nglob;
         nglob++;
-      } else if (strcmp(surf->sr[n]->style,"prob") == 0) {
+      } else if (strcmp(surf->sr[n]->style,"prob") == 0 ||
+          strcmp(surf->sr[n]->style,"prob/kk") == 0) {
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
         if (nprob >= KOKKOS_MAX_SURF_REACT_PER_TYPE)
           error->all(FLERR,"Kokkos currently supports two instances of each surface reaction method");
         sr_kk_prob_copy[nprob].copy((SurfReactProbKokkos*)(surf->sr[n]));
-        sr_kk_prob_copy[nprob].obj.pre_react();
-        sr_type_list[n] = 1;
-        sr_map[n] = nprob;
+#else
+        sr_buf_blit(k_sr_prob,nprob,(SurfReactProbKokkos*)(surf->sr[n]));
+#endif
+        KK_SR_H_PROB(nprob).pre_react();
+        KK_SR_H_TYPE(n) = 1;
+        KK_SR_H_MAP(n) = nprob;
         nprob++;
+      } else if (strcmp(surf->sr[n]->style,"adsorb") == 0 ||
+          strcmp(surf->sr[n]->style,"adsorb/kk") == 0) {
+#ifdef SPARTA_KOKKOS_FIXED_LISTS
+        if (nadsorb >= KOKKOS_MAX_SURF_REACT_PER_TYPE)
+          error->all(FLERR,"Kokkos currently supports two instances of each surface reaction method");
+        sr_kk_adsorb_copy[nadsorb].copy((SurfReactAdsorbKokkos*)(surf->sr[n]));
+#else
+        sr_buf_blit(k_sr_adsorb,nadsorb,(SurfReactAdsorbKokkos*)(surf->sr[n]));
+#endif
+        KK_SR_H_ADSORB(nadsorb).pre_react();
+        KK_SR_H_TYPE(n) = 2;
+        KK_SR_H_MAP(n) = nadsorb;
+        nadsorb++;
       } else {
         error->all(FLERR,"Unknown Kokkos surface reaction method");
       }
     }
+
+#ifndef SPARTA_KOKKOS_FIXED_LISTS
+
+    // the models were blitted into the host image of the buffers and their
+    //   pre_react() ran there; push the result to the device
+
+    sr_buf_sync(k_sr_global,d_sr_global);
+    sr_buf_sync(k_sr_prob,d_sr_prob);
+    sr_buf_sync(k_sr_adsorb,d_sr_adsorb);
+    sr_idx_sync(k_sr_type_list,d_sr_type_list);
+    sr_idx_sync(k_sr_map,d_sr_map);
+#endif
   }
 
   ParticleKokkos* particle_kk = (ParticleKokkos*) particle;
@@ -162,8 +219,9 @@ void SurfCollideSpecularKokkos::post_collide()
   //  would be orphaned and its allocation never freed
 
   for (int n = 0; n < surf->nsr; n++) {
-    if (sr_type_list[n] == 0) sr_kk_global_copy[sr_map[n]].obj.post_react();
-    else sr_kk_prob_copy[sr_map[n]].obj.post_react();
+    if (KK_SR_H_TYPE(n) == 0) KK_SR_H_GLOBAL(KK_SR_H_MAP(n)).post_react();
+    else if (KK_SR_H_TYPE(n) == 1) KK_SR_H_PROB(KK_SR_H_MAP(n)).post_react();
+    else KK_SR_H_ADSORB(KK_SR_H_MAP(n)).post_react();
   }
 }
 
@@ -191,17 +249,34 @@ void SurfCollideSpecularKokkos::backup()
   }
 
   if (surf->nsr > 0) {
-    int nglob,nprob;
-    nglob = nprob = 0;
+    int nglob,nprob,nadsorb;
+    nglob = nprob = nadsorb = 0;
     for (int n = 0; n < surf->nsr; n++) {
-      if (strcmp(surf->sr[n]->style,"global") == 0) {
-        sr_kk_global_copy[nglob].obj.backup();
+      if (strcmp(surf->sr[n]->style,"global") == 0 ||
+          strcmp(surf->sr[n]->style,"global/kk") == 0) {
+        KK_SR_H_GLOBAL(nglob).backup();
         nglob++;
-      } else if (strcmp(surf->sr[n]->style,"prob") == 0) {
-        sr_kk_prob_copy[nprob].obj.backup();
+      } else if (strcmp(surf->sr[n]->style,"prob") == 0 ||
+          strcmp(surf->sr[n]->style,"prob/kk") == 0) {
+        KK_SR_H_PROB(nprob).backup();
         nprob++;
+      } else if (strcmp(surf->sr[n]->style,"adsorb") == 0 ||
+          strcmp(surf->sr[n]->style,"adsorb/kk") == 0) {
+        KK_SR_H_ADSORB(nadsorb).backup();
+        nadsorb++;
       }
     }
+
+#ifndef SPARTA_KOKKOS_FIXED_LISTS
+
+    // backup() rewrites members of each model -- d_particles above all, which
+    //   a grow reallocates -- so the device image of the buffers is stale
+    //   until it is pushed again
+
+    sr_buf_sync(k_sr_global,d_sr_global);
+    sr_buf_sync(k_sr_prob,d_sr_prob);
+    sr_buf_sync(k_sr_adsorb,d_sr_adsorb);
+#endif
   }
 }
 
@@ -210,17 +285,34 @@ void SurfCollideSpecularKokkos::backup()
 void SurfCollideSpecularKokkos::restore()
 {
   if (surf->nsr > 0) {
-    int nglob,nprob;
-    nglob = nprob = 0;
+    int nglob,nprob,nadsorb;
+    nglob = nprob = nadsorb = 0;
     for (int n = 0; n < surf->nsr; n++) {
-      if (strcmp(surf->sr[n]->style,"global") == 0) {
-        sr_kk_global_copy[nglob].obj.restore();
+      if (strcmp(surf->sr[n]->style,"global") == 0 ||
+          strcmp(surf->sr[n]->style,"global/kk") == 0) {
+        KK_SR_H_GLOBAL(nglob).restore();
         nglob++;
-      } else if (strcmp(surf->sr[n]->style,"prob") == 0) {
-        sr_kk_prob_copy[nprob].obj.restore();
+      } else if (strcmp(surf->sr[n]->style,"prob") == 0 ||
+          strcmp(surf->sr[n]->style,"prob/kk") == 0) {
+        KK_SR_H_PROB(nprob).restore();
         nprob++;
+      } else if (strcmp(surf->sr[n]->style,"adsorb") == 0 ||
+          strcmp(surf->sr[n]->style,"adsorb/kk") == 0) {
+        KK_SR_H_ADSORB(nadsorb).restore();
+        nadsorb++;
       }
     }
+
+#ifndef SPARTA_KOKKOS_FIXED_LISTS
+
+    // restore() writes no member of a model today, only deep_copies into Views
+    //   the model already holds, but the buffers are pushed for the same reason
+    //   backup() pushes them: the device image must never trail the host one
+
+    sr_buf_sync(k_sr_global,d_sr_global);
+    sr_buf_sync(k_sr_prob,d_sr_prob);
+    sr_buf_sync(k_sr_adsorb,d_sr_adsorb);
+#endif
   }
 
   Kokkos::deep_copy(d_scalars,0);

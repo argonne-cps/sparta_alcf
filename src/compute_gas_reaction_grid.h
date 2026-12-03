@@ -1,6 +1,6 @@
 /* ----------------------------------------------------------------------
    SPARTA - Stochastic PArallel Rarefied-gas Time-accurate Analyzer
-   http://sparta.sandia.gov
+   https://sparta.github.io
    Steve Plimpton, sjplimp@gmail.com, Michael Gallis, magalli@sandia.gov
    Sandia National Laboratories
 
@@ -29,6 +29,7 @@ namespace SPARTA_NS {
 class ComputeGasReactionGrid : public Compute {
  public:
   ComputeGasReactionGrid(class SPARTA *, int, char **);
+  ComputeGasReactionGrid(class SPARTA* sparta) : Compute(sparta) {} // needed for Kokkos
   ~ComputeGasReactionGrid();
   void init();
   void compute_per_grid();
@@ -40,6 +41,7 @@ class ComputeGasReactionGrid : public Compute {
  protected:
   int groupbit,imix,mode,ncol;
   int *selectlist,*reaction2col;
+  int nlist_define;          // react->nlist when compute was defined
 
   int nglocal;
   Grid::ChildInfo *cinfo;    // local copy

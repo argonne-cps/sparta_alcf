@@ -54,9 +54,9 @@ ComputePropertySurf::ComputePropertySurf(SPARTA *sparta, int narg, char **arg) :
 
     if (dimension == 2)
       if ((strcmp(arg[iarg],"v1z") == 0) || (strcmp(arg[iarg],"v2z") == 0) ||
-	  (strcmp(arg[iarg],"v3x") == 0) || (strcmp(arg[iarg],"v3y") == 0) ||
-	  (strcmp(arg[iarg],"v3z") == 0) || (strcmp(arg[iarg],"zc") == 0) ||
-	  (strcmp(arg[iarg],"normz") == 0))
+          (strcmp(arg[iarg],"v3x") == 0) || (strcmp(arg[iarg],"v3y") == 0) ||
+          (strcmp(arg[iarg],"v3z") == 0) || (strcmp(arg[iarg],"zc") == 0) ||
+          (strcmp(arg[iarg],"normz") == 0))
         error->all(FLERR,"Invalid compute property/surf field for 2d simulation");
 
     if (strcmp(arg[iarg],"id") == 0) {
@@ -135,19 +135,31 @@ void ComputePropertySurf::init()
 
   distributed = surf->distributed;
 
-  // one-time setup of cglobal list of owned elements in the group
-  // nsown = # of surf elements I own
-  // nchoose = # of nown surf elements in surface group
-  // cglobal[] = global indices for nchoose elements
-  //             used to access lines/tris in Surf
-  // clocal[] = local indices for nchoose elements
-  //            used to access nown data from per-surf computes,fixes,variables
+  // setup of cglobal, the local -> global index map for the elements
+  //   this proc owns
+  // nsown = # of surf elements I own, and the number of output rows: the
+  //   per-surf output is sized nsown below and every consumer reads
+  //   surf->nown rows of it (fix_ave_surf.cpp:215)
+  // cglobal[] therefore has nsown entries, one per owned element, NOT one per
+  //   group member.  The pack methods zero the rows whose element is outside
+  //   the group, which is what their "else buf[n] = 0.0" branch is for; if
+  //   cglobal held only group members those loops would read past it and then
+  //   index lines[]/tris[] with whatever came back
+  // nchoose = # of owned elements that are in the group, reported only
 
   int me = comm->me;
   int nprocs = comm->nprocs;
 
-  if (!firstflag) return;
+  // redo setup on every init(), since surfs may have been added or removed
+  //   (read_surf, remove_surf) since the previous run, changing surf->nown
+
   firstflag = 0;
+  memory->destroy(cglobal);
+  memory->destroy(vector_surf);
+  memory->destroy(array_surf);
+  cglobal = NULL;
+  vector_surf = NULL;
+  array_surf = NULL;
 
   Surf::Line *lines;
   Surf::Tri *tris;
@@ -160,20 +172,7 @@ void ComputePropertySurf::init()
   nsown = surf->nown;
   int m;
 
-  nchoose = 0;
-  for (int i = 0; i < nsown; i++) {
-    if (dimension == 2) {
-      if (!distributed) m = me + i*nprocs;
-      else m = i;
-      if (lines[m].mask & groupbit) nchoose++;
-    } else {
-      if (!distributed) m = me + i*nprocs;
-      else m = i;
-      if (tris[m].mask & groupbit) nchoose++;
-    }
-  }
-
-  memory->create(cglobal,nchoose,"property/surf:cglobal");
+  memory->create(cglobal,nsown,"property/surf:cglobal");
   if (nvalues == 1)
     memory->create(vector_surf,nsown,"property/surf:vector_surf");
   else
@@ -181,14 +180,13 @@ void ComputePropertySurf::init()
 
   nchoose = 0;
   for (int i = 0; i < nsown; i++) {
+    if (!distributed) m = me + i*nprocs;
+    else m = i;
+    cglobal[i] = m;
     if (dimension == 2) {
-      if (!distributed) m = me + i*nprocs;
-      else m = i;
-      if (lines[m].mask & groupbit) cglobal[nchoose++] = m;
+      if (lines[m].mask & groupbit) nchoose++;
     } else {
-      if (!distributed) m = me + i*nprocs;
-      else m = i;
-      if (tris[m].mask & groupbit) cglobal[nchoose++] = m;
+      if (tris[m].mask & groupbit) nchoose++;
     }
   }
 }
@@ -219,7 +217,7 @@ void ComputePropertySurf::compute_per_surf()
 bigint ComputePropertySurf::memory_usage()
 {
   bigint bytes;
-  bytes = nvalues*nsown * sizeof(double);
+  bytes = (bigint) nvalues*nsown * sizeof(double);
   return bytes;
 }
 
@@ -237,7 +235,7 @@ void ComputePropertySurf::pack_id(int n)
     Surf::Line *lines;
     if (distributed) lines = surf->mylines;
     else lines = surf->lines;
-    for (int i = 0; i < nchoose; i++) {
+    for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (lines[m].mask & groupbit) buf[n] = lines[m].id;
       else buf[n] = 0.0;
@@ -434,7 +432,7 @@ void ComputePropertySurf::pack_v3y(int n)
   else tris = surf->tris;
   for (int i = 0; i < nsown; i++) {
     m = cglobal[i];
-    if (tris[m].mask & groupbit) buf[n] = tris[m].p1[1];
+    if (tris[m].mask & groupbit) buf[n] = tris[m].p3[1];
     else buf[n] = 0.0;
     n += nvalues;
   }
@@ -451,7 +449,7 @@ void ComputePropertySurf::pack_v3z(int n)
   else tris = surf->tris;
   for (int i = 0; i < nsown; i++) {
     m = cglobal[i];
-    if (tris[m].mask & groupbit) buf[n] = tris[m].p1[2];
+    if (tris[m].mask & groupbit) buf[n] = tris[m].p3[2];
     else buf[n] = 0.0;
     n += nvalues;
   }
@@ -470,7 +468,7 @@ void ComputePropertySurf::pack_xc(int n)
     for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (lines[m].mask & groupbit)
-	buf[n] = 0.5 * (lines[m].p1[0] + lines[m].p2[0]);
+        buf[n] = 0.5 * (lines[m].p1[0] + lines[m].p2[0]);
       else buf[n] = 0.0;
       n += nvalues;
     }
@@ -481,7 +479,7 @@ void ComputePropertySurf::pack_xc(int n)
     for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (tris[m].mask & groupbit)
-	buf[n] = THIRD * (tris[m].p1[0] + tris[m].p2[0] + tris[m].p3[0]);
+        buf[n] = THIRD * (tris[m].p1[0] + tris[m].p2[0] + tris[m].p3[0]);
       else buf[n] = 0.0;
       n += nvalues;
     }
@@ -501,7 +499,7 @@ void ComputePropertySurf::pack_yc(int n)
     for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (lines[m].mask & groupbit)
-	buf[n] = 0.5 * (lines[m].p1[1] + lines[m].p2[1]);
+        buf[n] = 0.5 * (lines[m].p1[1] + lines[m].p2[1]);
       else buf[n] = 0.0;
       n += nvalues;
     }
@@ -512,7 +510,7 @@ void ComputePropertySurf::pack_yc(int n)
     for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (tris[m].mask & groupbit)
-	buf[n] = THIRD * (tris[m].p1[1] + tris[m].p2[1] + tris[m].p3[1]);
+        buf[n] = THIRD * (tris[m].p1[1] + tris[m].p2[1] + tris[m].p3[1]);
       else buf[n] = 0.0;
       n += nvalues;
     }
@@ -551,8 +549,8 @@ void ComputePropertySurf::pack_area(int n)
     for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (lines[m].mask & groupbit) {
-	MathExtra::sub3(lines[m].p2,lines[m].p1,p12);
-	buf[n] = MathExtra::len3(p12);
+        MathExtra::sub3(lines[m].p2,lines[m].p1,p12);
+        buf[n] = MathExtra::len3(p12);
       } else buf[n] = 0.0;
       n += nvalues;
     }
@@ -564,10 +562,10 @@ void ComputePropertySurf::pack_area(int n)
     for (int i = 0; i < nsown; i++) {
       m = cglobal[i];
       if (tris[m].mask & groupbit) {
-	MathExtra::sub3(tris[m].p2,tris[m].p1,p12);
-	MathExtra::sub3(tris[m].p3,tris[m].p2,p12);
-	MathExtra::cross3(p12,p23,cross);
-	buf[n] = 0.5 * MathExtra::len3(cross);
+        MathExtra::sub3(tris[m].p2,tris[m].p1,p12);
+        MathExtra::sub3(tris[m].p3,tris[m].p2,p23);
+        MathExtra::cross3(p12,p23,cross);
+        buf[n] = 0.5 * MathExtra::len3(cross);
       } else buf[n] = 0.0;
       n += nvalues;
     }

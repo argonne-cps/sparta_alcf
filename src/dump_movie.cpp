@@ -37,6 +37,25 @@ DumpMovie::DumpMovie(SPARTA *sparta, int narg, char **arg) :
   fp = NULL;
 }
 
+/* ----------------------------------------------------------------------
+   close the FFmpeg pipe with pclose() so FFmpeg finishes the movie file
+   set fp = NULL so ~Dump() does not fclose() the popen() stream
+------------------------------------------------------------------------- */
+
+DumpMovie::~DumpMovie()
+{
+  // use Dump::me, comm may already be deleted when output is destroyed
+
+  if ((me == 0) && (fp != NULL)) {
+#if defined(_WIN32)
+    _pclose(fp);
+#else
+    pclose(fp);
+#endif
+  }
+  fp = NULL;
+}
+
 /* ---------------------------------------------------------------------- */
 
 void DumpMovie::openfile()
@@ -46,7 +65,7 @@ void DumpMovie::openfile()
   if ((comm->me == 0) && (fp == NULL)) {
 
 #ifdef SPARTA_FFMPEG
-    sprintf(moviecmd,"ffmpeg -v error -y -r %.2f -f image2pipe -c:v ppm -i - "
+    snprintf(moviecmd,1024,"ffmpeg -v error -y -r %.2f -f image2pipe -c:v ppm -i - "
             "-r 24.0 -b:v %dk %s ", framerate, bitrate, filename);
 #else
     error->one(FLERR,"Support for writing movies not included");
@@ -60,7 +79,7 @@ void DumpMovie::openfile()
 
     if (fp == NULL) {
       char str[128];
-      sprintf(str,"Failed to open FFmpeg pipeline to file %s",filename);
+      snprintf(str,128,"Failed to open FFmpeg pipeline to file %s",filename);
       error->one(FLERR,str);
     }
   }

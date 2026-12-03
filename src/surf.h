@@ -37,7 +37,7 @@ class Surf : protected Pointers {
   double bblo[3],bbhi[3];   // bounding box around surfs
   int tally_comm;           // style of comm for explicit surf tallies
 
-  int nreact_one;           // surface reactions in current step
+  bigint nreact_one;        // surface reactions in current step
   bigint nreact_running;    // running count of surface reactions
 
   int ngroup;               // # of defined groups
@@ -239,13 +239,13 @@ class Surf : protected Pointers {
   void write_restart(FILE *);
   void read_restart(FILE *);
   int size_restart_one();
-  int size_restart();
-  int pack_restart(char *);
+  bigint size_restart();
+  bigint pack_restart(char *);
 
   virtual void grow(int);
   virtual void grow_own(int);
 
-  bigint memory_usage();
+  virtual bigint memory_usage();
 
   // surf_collate.cpp
   // including callback functions
@@ -265,7 +265,7 @@ class Surf : protected Pointers {
   // including callback functions
 
   void redistribute_surfs(int, Line *, Tri *,
-			  int, int *, double **, bigint, bigint);
+                          int, int *, double **, bigint, bigint);
 
   void compress_explicit();
   void compress_implicit();
@@ -273,13 +273,14 @@ class Surf : protected Pointers {
   void spread_own2local(int, int, void *, void *);
   void spread_own2local_reduce(int, int, void *, void *);
   void spread_own2local_rendezvous(int, int, void *, void *);
+  void spread_own2local_implicit(int, int, void *, void *);
   void assign_unique();
   void spread_local2own(int, int, void *, void *);
 
   static int rendezvous_redistribute_surfs(int, char *, int &, int *&,
-					   char *&, void *);
+                                           char *&, void *);
   static int rendezvous_redistribute_custom(int, char *, int &, int *&,
-					    char *&, void *);
+                                            char *&, void *);
 
   // surf_custom.cpp
 
@@ -327,7 +328,7 @@ class Surf : protected Pointers {
   // redistribute_surfs rendezvous
 
   bigint redistribute_nsurf_old;
-  int redistribute_surfperproc;
+  bigint redistribute_surfperproc;
   Line *redistribute_lines_contig;
   Tri *redistribute_tris_contig;
 
@@ -387,11 +388,13 @@ class Surf : protected Pointers {
   //static int rendezvous_tris(int, char *,
   //                           int &, int *&, char *&, void *);
   static int rendezvous_own2local(int, char *,
-				  int &, int *&, char *&, void *);
+                                  int &, int *&, char *&, void *);
+  static int rendezvous_own2local_implicit(int, char *,
+                                           int &, int *&, char *&, void *);
   static int rendezvous_unique(int, char *,
-			       int &, int *&, char *&, void *);
+                               int &, int *&, char *&, void *);
   static int rendezvous_local2own(int, char *,
-				  int &, int *&, char *&, void *);
+                                  int &, int *&, char *&, void *);
 
   // union data struct for packing 32-bit and 64-bit ints into double bufs
   // this avoids aliasing issues by having 3 pointers (double,int,uint)
@@ -440,7 +443,7 @@ Self-explanatory.
 E: %d surface elements not assigned to a collision model
 
 All surface elements must be assigned to a surface collision model via
-the surf_modify command before a simulation is perforemd.
+the surf_modify command before a simulation is performed.
 
 E: Reuse of surf_collide ID
 

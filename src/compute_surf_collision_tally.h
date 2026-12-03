@@ -1,6 +1,6 @@
 /* ----------------------------------------------------------------------
    SPARTA - Stochastic PArallel Rarefied-gas Time-accurate Analyzer
-   http://sparta.sandia.gov
+   https://sparta.github.io
    Steve Plimpton, sjplimp@gmail.com, Michael Gallis, magalli@sandia.gov
    Sandia National Laboratories
 
@@ -29,10 +29,11 @@ namespace SPARTA_NS {
 class ComputeSurfCollisionTally : public Compute {
  public:
   ComputeSurfCollisionTally(class SPARTA *, int, char **);
+  ComputeSurfCollisionTally(class SPARTA* sparta) : Compute(sparta) {} // needed for Kokkos
   ~ComputeSurfCollisionTally();
   void init();
   void compute_per_tally();
-  void clear();
+  virtual void clear();
   void surf_tally(double, int, int, int, Particle::OnePart *,
                   Particle::OnePart *, Particle::OnePart *);
   int tallyinfo(surfint *&);

@@ -106,7 +106,7 @@ void ComputeFFTGridKokkos::post_constructor()
 
   fft_create();
 
-  MemKK::realloc_kokkos(d_fft, "fft/grid:fft", 2*nfft);
+  MemKK::realloc_kokkos(d_fft, "fft/grid:fft", (bigint) 2*nfft);
   d_fft_char = DAT::t_char_1d((char *)d_fft.data(),d_fft.size()*sizeof(FFT_SCALAR));
 
   memoryKK->create_kokkos(k_fftwork, fftwork, nfft, "fft/grid:fftwork");
@@ -123,7 +123,9 @@ void ComputeFFTGridKokkos::post_constructor()
 void ComputeFFTGridKokkos::compute_per_grid()
 {
   if (sparta->kokkos->prewrap) {
-    ComputeFFTGrid::compute_per_grid();
+    // base-class host path needs fft/irregular/map setup that the
+    // Kokkos post_constructor() does not perform
+    error->all(FLERR,"Cannot (yet) invoke compute fft/grid/kk before the first run");
   } else {
     compute_per_grid_kokkos();
     if (ncol == 1) {
@@ -157,7 +159,8 @@ void ComputeFFTGridKokkos::compute_per_grid_kokkos()
     if (ncol == 1)
       Kokkos::deep_copy(d_vector_grid,0.0);
     else
-      Kokkos::deep_copy(d_array_grid,0.0);
+      Kokkos::deep_copy(Kokkos::subview(d_array_grid,Kokkos::ALL(),
+                                        std::make_pair(startcol,ncol)),0.0);
   }
 
   // process values, one FFT per value
@@ -172,7 +175,7 @@ void ComputeFFTGridKokkos::compute_per_grid_kokkos()
     if (which[m] == COMPUTE) {
       Compute *c = modify->compute[vidx];
 
-      if (!c->kokkos_flag)
+      if (!c->kokkos_flag || !dynamic_cast<KokkosBase*>(c))
         error->all(FLERR,"Cannot (yet) use non-Kokkos computes with compute fft/grid/kk");
 
       KokkosBase* cKKBase = dynamic_cast<KokkosBase*>(c);
@@ -192,12 +195,13 @@ void ComputeFFTGridKokkos::compute_per_grid_kokkos()
         d_ingrid = cKKBase->d_vector_grid;
       } else {
         auto d_carray = cKKBase->d_array_grid;
-        auto d_ingrid = k_ingrid.view_device();
+        d_ingrid = k_ingrid.view_device();
+        auto l_ingrid = d_ingrid;
         const int n = grid->nlocal;
         const int aidxm1 = aidx - 1;
 
         Kokkos::parallel_for(n, SPARTA_LAMBDA(int i) {
-          d_ingrid[i] = d_carray(i,aidxm1);
+          l_ingrid[i] = d_carray(i,aidxm1);
         });
       }
 
@@ -207,8 +211,11 @@ void ComputeFFTGridKokkos::compute_per_grid_kokkos()
       Fix *fix = modify->fix[vidx];
 
       KokkosBase* fixKKBase = dynamic_cast<KokkosBase*>(fix);
+      // a fix keeps its per-grid output between invocations and grid migration
+      // can leave it current on the host alone, so ask for the device copy
+      if (fixKKBase) fixKKBase->sync_pergrid_device_kokkos();
 
-      if (!fixKKBase || !fix->per_grid_flag)
+      if (!fixKKBase || !fix->kokkos_flag || !fix->per_grid_flag)
         error->all(FLERR,"Unsupported fix used by compute fft/grid/kk");
 
       if (update->ntimestep % modify->fix[vidx]->per_grid_freq)
@@ -219,12 +226,13 @@ void ComputeFFTGridKokkos::compute_per_grid_kokkos()
         d_ingrid = fixKKBase->d_vector_grid;
       } else {
         auto d_farray = fixKKBase->d_array_grid;
-        auto d_ingrid = k_ingrid.view_device();
+        d_ingrid = k_ingrid.view_device();
+        auto l_ingrid = d_ingrid;
         const int n = grid->nlocal;
         const int aidxm1 = aidx - 1;
 
         Kokkos::parallel_for(n, SPARTA_LAMBDA(int i) {
-          d_ingrid[i] = d_farray(i,aidxm1);
+          l_ingrid[i] = d_farray(i,aidxm1);
         });
       }
 
@@ -234,6 +242,7 @@ void ComputeFFTGridKokkos::compute_per_grid_kokkos()
       input->variable->compute_grid(vidx,ingrid,1,0);
       k_ingrid.modify_host();
       k_ingrid.sync_device();
+      d_ingrid = k_ingrid.view_device();
     }
 
     // ------------------------------
@@ -377,7 +386,8 @@ void ComputeFFTGridKokkos::reallocate()
   }
 
   if (!conjugate) {
-    MemKK::realloc_kokkos(d_gridworkcomplex,"fft/grid:gridworkcomplex",2*nglocal);
+    MemKK::realloc_kokkos(d_gridworkcomplex,"fft/grid:gridworkcomplex",
+                          (bigint) 2*nglocal);
     d_gridworkcomplex_char = DAT::t_char_1d((char *)d_gridworkcomplex.data(),d_gridworkcomplex.size()*sizeof(FFT_SCALAR));
   }
 
@@ -509,7 +519,10 @@ void ComputeFFTGridKokkos::fft_create()
   nyfft = nyhi - nylo + 1;
   nzfft = nzhi - nzlo + 1;
 
-  nfft = nxfft * nyfft * nzfft;
+  bigint nfftbig = (bigint) nxfft * nyfft * nzfft;
+  if (2*nfftbig > MAXSMALLINT)
+    error->all(FLERR,"Compute fft/grid FFT size exceeds 2^31 per proc");
+  nfft = nfftbig;
 
   //printf("FFT %d: nxyz %d %d %d np xyz %d %d %d: "
   //       "x %d %d y %d %d z %d %d: %d\n",
@@ -522,7 +535,13 @@ void ComputeFFTGridKokkos::fft_create()
 
   // create FFT plan
 
-  int collective_flag = 0; // not yet supported in Kokkos version
+  // collective remap is not implemented in the Kokkos remap (see the comment
+  //   in RemapKokkos2d::remap_2d_kokkos).  this matches the host on every
+  //   platform that is not Blue Gene: ComputeFFTGrid sets collective_flag
+  //   from #ifdef __bg__ and uses 0 otherwise, so there is no user-visible
+  //   setting being dropped here
+
+  int collective_flag = 0;
   int gpu_aware_flag = sparta->kokkos->gpu_aware_flag;
 
   int tmp;
@@ -583,7 +602,7 @@ void ComputeFFTGridKokkos::irregular_create()
   Kokkos::parallel_for(nglocal, SPARTA_CLASS_LAMBDA(int i) {
     const cellint gid = d_cells[i].id;
     const int iy = ((gid-1) / nx) % ny;
-    const int iz = (gid-1) / (nx*ny);
+    const int iz = (gid-1) / ((bigint) nx*ny);
 
     int ipy = static_cast<int> (1.0*iy/ny * npy);
     while (1) {
@@ -626,7 +645,7 @@ void ComputeFFTGridKokkos::irregular_create()
     const cellint gid = d_idrecv[i];
     const int ix = (gid-1) % nx;
     const int iy = ((gid-1) / nx) % ny;
-    const int iz = (gid-1) / (nx*ny);
+    const int iz = (gid-1) / ((bigint) nx*ny);
     d_map1[i] = (iz-nzlo)*nxfft*nyfft + (iy-nylo)*nxfft + (ix-nxlo);
   });
 
@@ -706,7 +725,7 @@ void ComputeFFTGridKokkos::print_FFT_info()
 {
   if (comm->me == 0) {
     char str[64];
-    sprintf(str,"Using " SPARTA_FFT_PREC " precision " SPARTA_FFT_KOKKOS_LIB " for FFTs\n");
+    snprintf(str,sizeof(str),"Using " SPARTA_FFT_PREC " precision " SPARTA_FFT_KOKKOS_LIB " for FFTs\n");
     if (screen) fprintf(screen,"%s",str);
     if (logfile) fprintf(logfile,"%s",str);
   }

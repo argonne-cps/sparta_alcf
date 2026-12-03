@@ -27,7 +27,7 @@ class VariableKokkos : public Variable {
 //  using Variable::Tree;
 
  private:
-  double evaluate(char *, Tree **) override;
+  void custom_sync(int) override;
   double eval_tree(Tree *, int) override;
   void particle_vector(char *, Tree **, Tree **, int &) override;
   void grid_vector(char *, Tree **, Tree **, int &) override;
@@ -100,7 +100,7 @@ This is to insure they stay in sync.
 E: Variable has circular dependency
 
 A circular dependency is when variable "a" in used by variable "b" and
-variable "b" is also used by varaible "a".  Circular dependencies with
+variable "b" is also used by variable "a".  Circular dependencies with
 longer chains of dependence are also not allowed.
 
 E: Invalid syntax in variable formula
@@ -210,9 +210,10 @@ E: Modulo 0 in variable formula
 
 Self-explanatory.
 
-E: Power by 0 in variable formula
+E: Invalid power expression in variable formula
 
-Self-explanatory.
+A zero base cannot be raised to a negative power in a variable
+formula, since the result is infinite.
 
 E: Sqrt of negative value in variable formula
 

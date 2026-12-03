@@ -53,6 +53,9 @@ class GridKokkos : public Grid {
 // operations with grid cell IDs
   void update_hash();
 
+  // re-establish device state after a host fix rebuilt the grid/surfs
+  void resync_after_host_change();
+
   /* ----------------------------------------------------------------------
      compute lo/hi extent of a specific child cell within a parent cell
      plevel = level of parent
@@ -117,9 +120,34 @@ class GridKokkos : public Grid {
       ix = static_cast<int> ((x[0]-lo[0]) * nx/(hi[0]-lo[0]));
       iy = static_cast<int> ((x[1]-lo[1]) * ny/(hi[1]-lo[1]));
       iz = static_cast<int> ((x[2]-lo[2]) * nz/(hi[2]-lo[2]));
-      if (ix == nx) ix--;
-      if (iy == ny) iy--;
-      if (iz == nz) iz--;
+      // insure indices match grid cell boundaries in case of round-off error
+      // via master equation id_child_lohi(), same as Grid::id_point_child()
+
+      double edge;
+
+      edge = lo[0] + ix*(hi[0]-lo[0])/nx;
+      if (x[0] < edge) ix--;
+      edge = lo[0] + (ix+1)*(hi[0]-lo[0])/nx;
+      if (x[0] >= edge) ix++;
+
+      edge = lo[1] + iy*(hi[1]-lo[1])/ny;
+      if (x[1] < edge) iy--;
+      edge = lo[1] + (iy+1)*(hi[1]-lo[1])/ny;
+      if (x[1] >= edge) iy++;
+
+      edge = lo[2] + iz*(hi[2]-lo[2])/nz;
+      if (x[2] < edge) iz--;
+      edge = lo[2] + (iz+1)*(hi[2]-lo[2])/nz;
+      if (x[2] >= edge) iz++;
+
+      // insure indices range from 0 to Nxyz-1 inclusive
+
+      if (ix < 0) ix = 0;
+      if (ix > nx-1) ix = nx-1;
+      if (iy < 0) iy = 0;
+      if (iy > ny-1) iy = ny-1;
+      if (iz < 0) iz = 0;
+      if (iz > nz-1) iz = nz-1;
 
       ichild = (cellint) iz*nx*ny + (cellint) iy*nx + ix + 1;
       childID = (ichild << k_plevels.view_device()[level].nbits) | id;
@@ -164,9 +192,13 @@ class GridKokkos : public Grid {
   tdual_pcell_1d k_pcells;
   tdual_plevel_1d k_plevels;
 
-  Kokkos::Crs<int, DeviceType, void, int> d_csurfs;
-  Kokkos::Crs<int, DeviceType, void, int> d_csplits;
-  Kokkos::Crs<int, DeviceType, void, int> d_csubs;
+  // Crs row_map offsets index the flattened per-cell surf lists.  Under
+  //   BIGBIG the total entry count on a rank can exceed 2^31, so the offset
+  //   type must be 64-bit; under BIG it cannot, and a 32-bit row_map halves
+  //   the bytes touched by the per-particle surf lookups in the move kernel.
+  Kokkos::Crs<int, DeviceType, void, crs_size_type> d_csurfs;
+  Kokkos::Crs<int, DeviceType, void, crs_size_type> d_csplits;
+  Kokkos::Crs<int, DeviceType, void, crs_size_type> d_csubs;
 
   DAT::t_int_1d d_cellcount;
   DAT::t_int_2d d_plist;
@@ -174,6 +206,19 @@ class GridKokkos : public Grid {
   // hash for all cell IDs (owned,ghost,parent).  The _d postfix refers to the
   // fact that this hash lives on "device"
   hash_type hash_kk;
+
+  // device copy of Grid::halo_index, the dense alternative to hash_kk for the
+  //   uniform-grid fast path in UpdateKokkos::move(): maps a cell's position
+  //   within this proc's halo straight to its local index, so a lookup is one
+  //   indexed load rather than a dependent probe chain.
+  // the halo_* extents that key it are the base class members, since the map
+  //   is built there and this is only the upload.
+  // extent 0 means unavailable, and callers must fall back to hash_kk.
+
+  DAT::t_int_1d d_halo_index;
+
+  void update_halo_index();
+  bigint memory_usage() override;
 
   DAT::tdual_int_1d k_ewhich,k_eicol,k_edcol;
 

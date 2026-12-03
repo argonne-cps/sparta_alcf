@@ -27,13 +27,16 @@ class Grid : protected Pointers {
  public:
   int exist;            // 1 if grid is defined
   int exist_ghost;      // 1 if ghost cells exist
+  int changed;          // set by notify_changed() when grid/surf topology changes
+                        // (e.g. ablation, adaptation); consumed by KOKKOS to
+                        // resync per-cell surf graphs to device mid-run
   int clumped;          // 1 if grid ownership is clumped, due to RCB
                         // if not, some operations are not allowed
 
   bigint ncell;         // global count of child cells (unsplit+split, no sub)
   bigint nunsplit;      // global count of unsplit cells
-  int nsplit;           // global count of split cells
-  int nsub;             // global count of split sub cells
+  bigint nsplit;        // global count of split cells
+  bigint nsub;          // global count of split sub cells
 
   int maxlevel;         // max level of any child cell in grid, 0 = root
   int plevel_limit;     // allocation bound of plevels
@@ -99,6 +102,22 @@ class Grid : protected Pointers {
 
   MyHash *hash;
   int hashfilled;             // 1 if hash is filled with cell IDs
+
+  // dense alternative to hash for the uniform-grid fast path in Update::move()
+  //   maps a cell's position within this proc's halo straight to its local
+  //   index, so a lookup is one indexed load rather than a chain of probes
+  // sized by the halo, not the global grid, so it is O(nlocal+nghost) per proc
+  //   and constant under weak scaling
+  // halo_[ijk]lo is the ring position where the halo arc begins, so a
+  //   periodically wrapped ghost layer needs no special case
+  // NULL means unavailable -- optmove not requested, a non-uniform grid, or a
+  //   halo whose bounding box holds far more sites than it has cells -- and
+  //   callers must fall back to hash
+
+  int *halo_index;            // -1 where this proc holds no cell
+  int maxhalo;                // allocated length of halo_index
+  int halo_ilo,halo_jlo,halo_klo;
+  int halo_nx,halo_ny,halo_nz;
 
   // list data structs
 
@@ -242,6 +261,8 @@ class Grid : protected Pointers {
   void remove_ghosts();
   void acquire_ghosts(int surfflag=1);
   void rehash();
+  void update_halo_index();
+  void halo_free(int *);
   void find_neighbors();
   void unset_neighbors();
   void reset_neighbors();
@@ -263,12 +284,12 @@ class Grid : protected Pointers {
 
   void write_restart(FILE *);
   void read_restart(FILE *);
-  int size_restart();
-  int size_restart(int);
-  int pack_restart(char *);
-  int unpack_restart(char *);
+  bigint size_restart();
+  bigint size_restart(int);
+  bigint pack_restart(char *);
+  bigint unpack_restart(char *);
 
-  bigint memory_usage();
+  virtual bigint memory_usage();
 
   void debug();
 
@@ -286,11 +307,11 @@ class Grid : protected Pointers {
 
   // grid_comm.cpp
 
-  int pack_one(int, char *, int, int, int, int);
-  int unpack_one(char *, int, int, int, int sortflag=0);
-  int pack_one_adapt(char *, char *, int);
-  int pack_particles(int, char *, int);
-  int unpack_particles(char *, int, int);
+  bigint pack_one(int, char *, int, int, int, int);
+  bigint unpack_one(char *, int, int, int, int sortflag=0);
+  bigint pack_one_adapt(char *, char *, int);
+  bigint pack_particles(int, char *, int);
+  bigint unpack_particles(char *, int, int);
   void unpack_particles_adapt(int, char *);
   void compress();
 
@@ -363,6 +384,8 @@ class Grid : protected Pointers {
   }
 
  protected:
+  void collate_implicit(int, int, cellint *, double **, double **);
+
   int me;
   int maxcell;             // size of cells
   int maxsplit;            // size of sinfo
